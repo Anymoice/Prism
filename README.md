@@ -26,7 +26,7 @@ xcodegen generate
 open Prism.xcodeproj
 ```
 
-也可以直接前往本仓库 **GitHub Actions** 下载最新自动编译并完成 Ad-hoc 签名的 `Prism-macOS.zip` 解压运行。
+也可以直接前往本仓库 [**GitHub Releases**](https://github.com/Anymoice/Prism/releases) 一键下载最新自动构建的 **`Prism.dmg`** 拖拽至 `Applications` 安装（因自用未走 Apple 付费公证，浏览器下载首次打开如提示无法验证，终端执行一次 `xattr -cr /Applications/Prism.app` 即可）。
 
 ## 技术规格文档
 

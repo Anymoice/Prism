@@ -93,7 +93,7 @@ jobs:
             CODE_SIGNING_ALLOWED=NO \
             DEVELOPMENT_TEAM=""
 
-      - name: Ad-hoc Sign & Package Prism-macOS.zip
+      - name: Ad-hoc Sign & Package Prism.dmg and Prism-macOS.zip
         run: |
           APP_PATH="build/Build/Products/Release/Prism.app"
           if [ ! -d "$APP_PATH" ]; then
@@ -103,11 +103,47 @@ jobs:
           fi
           codesign --force --deep --sign - --entitlements Prism/Supporting/Prism.entitlements "$APP_PATH"
           ditto -c -k --keepParent "$APP_PATH" Prism-macOS.zip
-          ls -lh Prism-macOS.zip
 
-      - name: Upload Prism-macOS.zip Artifact
+          rm -rf dmg_root Prism.dmg
+          mkdir -p dmg_root
+          touch dmg_root/.metadata_never_index
+          cp -R "$APP_PATH" dmg_root/Prism.app
+          ln -s /Applications dmg_root/Applications
+
+          for attempt in 1 2 3; do
+            if hdiutil create -volname "Prism" -srcfolder dmg_root -ov -format UDZO Prism.dmg; then
+              break
+            fi
+            echo "hdiutil attempt ${attempt} busy, retrying..."
+            sleep 3
+          done
+
+          test -s Prism.dmg
+          ls -lh Prism.dmg Prism-macOS.zip
+
+      - name: Upload Prism.dmg & Prism-macOS.zip Artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: Prism-macOS-Universal
-          path: Prism-macOS.zip
+          name: Prism-macOS-DMG
+          path: |
+            Prism.dmg
+            Prism-macOS.zip
           if-no-files-found: error
+
+      - name: Publish Prism.dmg to GitHub Releases
+        if: github.event_name != 'pull_request'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          TAG_NAME="${GITHUB_REF_NAME}"
+          if [[ "$TAG_NAME" != v* ]]; then
+            TAG_NAME="v0.1.0"
+          fi
+          if gh release view "$TAG_NAME" >/dev/null 2>&1; then
+            gh release upload "$TAG_NAME" Prism.dmg Prism-macOS.zip --clobber
+          else
+            gh release create "$TAG_NAME" Prism.dmg Prism-macOS.zip \
+              --title "Prism ${TAG_NAME} — macOS 26+ Native Liquid Glass Toolkit" \
+              --notes "Prism ${TAG_NAME}（macOS 26.0+ 原生 Liquid Glass 全能效率工具套件 Universal 安装包）：包含 Prism.dmg 拖拽安装镜像（含 Applications 快捷入口）与 Prism-macOS.zip。自用版采用 Ad-hoc 签名，首次从浏览器下载拖入 /Applications 后如遇系统拦截可执行：xattr -cr /Applications/Prism.app"
+          fi
+
