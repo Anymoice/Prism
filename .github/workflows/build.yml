@@ -23,7 +23,7 @@ env:
 jobs:
   build-macos:
     name: Build & Verify Prism.app (macOS 26 Liquid Glass SDK)
-    runs-on: macos-26-intel
+    runs-on: macos-26
     timeout-minutes: 20
     steps:
       - name: Checkout Repository
