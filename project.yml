@@ -49,8 +49,6 @@ targets:
       - sdk: Quartz.framework
       - sdk: Charts.framework
       - sdk: UniformTypeIdentifiers.framework
-      - sdk: AppleArchive.framework
-      - sdk: Compression.framework
       - sdk: Carbon.framework
       - sdk: IOKit.framework
       - sdk: UserNotifications.framework
