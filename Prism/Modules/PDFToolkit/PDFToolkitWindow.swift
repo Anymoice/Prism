@@ -658,34 +658,33 @@ private struct NativePDFKitContainer: NSViewRepresentable {
     @MainActor
     final class Coordinator: NSObject {
         let onPageChanged: (Int) -> Void
-        private var observer: NSObjectProtocol?
 
         init(onPageChanged: @escaping (Int) -> Void) {
             self.onPageChanged = onPageChanged
         }
 
         func observe(pdfView: PDFView) {
-            observer = NotificationCenter.default.addObserver(
-                forName: .PDFViewPageChanged,
-                object: pdfView,
-                queue: .main
-            ) { [weak self, weak pdfView] _ in
-                MainActor.assumeIsolated {
-                    guard let pdfView,
-                          let doc = pdfView.document,
-                          let page = pdfView.currentPage else { return }
-                    let idx = doc.index(for: page)
-                    if idx != NSNotFound {
-                        self?.onPageChanged(idx)
-                    }
-                }
+            NotificationCenter.default.removeObserver(self, name: .PDFViewPageChanged, object: nil)
+            NotificationCenter.default.addObserver(
+                self,
+                selector: #selector(handlePageChanged(_:)),
+                name: .PDFViewPageChanged,
+                object: pdfView
+            )
+        }
+
+        @objc private func handlePageChanged(_ notification: Notification) {
+            guard let pdfView = notification.object as? PDFView,
+                  let doc = pdfView.document,
+                  let page = pdfView.currentPage else { return }
+            let idx = doc.index(for: page)
+            if idx != NSNotFound {
+                onPageChanged(idx)
             }
         }
 
         deinit {
-            if let observer {
-                NotificationCenter.default.removeObserver(observer)
-            }
+            NotificationCenter.default.removeObserver(self)
         }
     }
 }

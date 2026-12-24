@@ -164,6 +164,7 @@ public enum PDFOperationsService {
 
     // MARK: - Offline Vision OCR Across Scanned PDF Pages
 
+    @MainActor
     public static func recognizeAllPagesText(document: PDFDocument) async -> String {
         var collected: [String] = []
         for idx in 0..<document.pageCount {
