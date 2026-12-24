@@ -1,0 +1,110 @@
+name: Build Prism macOS 26 App
+
+on:
+  push:
+    branches:
+      - main
+      - "feat/**"
+    tags:
+      - "v*"
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: build-prism-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: write
+
+jobs:
+  build-macos:
+    name: Build & Verify Prism.app (macOS 26 Liquid Glass SDK)
+    runs-on: macos-26-intel
+    timeout-minutes: 20
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v4
+
+      - name: Select Latest Installed Xcode 26+
+        run: |
+          ls -d /Applications/Xcode*.app || true
+          LATEST_XCODE=$(ls -d /Applications/Xcode_*.app 2>/dev/null | grep -v -i "beta" | sort -V | tail -n 1 || true)
+          if [ -z "$LATEST_XCODE" ]; then
+            LATEST_XCODE=$(ls -d /Applications/Xcode*.app 2>/dev/null | sort -V | tail -n 1 || true)
+          fi
+          if [ -n "$LATEST_XCODE" ] && [ -d "$LATEST_XCODE" ]; then
+            sudo xcode-select -s "$LATEST_XCODE/Contents/Developer"
+          fi
+          xcodebuild -version
+
+      - name: Generate Prism.xcodeproj via XcodeGen
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          HOMEBREW_NO_AUTO_UPDATE: "1"
+        run: |
+          if command -v xcodegen >/dev/null 2>&1; then
+            xcodegen generate
+          else
+            rm -rf /tmp/xg && mkdir -p /tmp/xg
+            if gh release download --repo yonaskolb/XcodeGen --pattern "xcodegen.zip" --dir /tmp/xg; then
+              unzip -q /tmp/xg/xcodegen.zip -d /tmp/xg
+              XCODEGEN_BIN=$(find /tmp/xg -type f -name xcodegen | head -n 1)
+              chmod +x "$XCODEGEN_BIN"
+              "$XCODEGEN_BIN" generate
+            else
+              brew install xcodegen
+              xcodegen generate
+            fi
+          fi
+
+      - name: Build Universal Prism.app (arm64 + x86_64, macOS 26.0+)
+        run: |
+          set -o pipefail
+          xcodebuild build \
+            -project Prism.xcodeproj \
+            -scheme "Prism" \
+            -configuration Release \
+            -sdk macosx \
+            -derivedDataPath build \
+            ARCHS="arm64 x86_64" \
+            ONLY_ACTIVE_ARCH=NO \
+            CODE_SIGN_IDENTITY="" \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGNING_ALLOWED=NO \
+            DEVELOPMENT_TEAM="" 2>&1 | tee "/tmp/xcodebuild_Prism.log" || {
+              grep -E "error:|fatal error:" "/tmp/xcodebuild_Prism.log" | head -n 40
+              tail -n 80 "/tmp/xcodebuild_Prism.log"
+              exit 1
+            }
+
+      - name: Build Unit Tests Target
+        run: |
+          set -o pipefail
+          xcodebuild build-for-testing \
+            -project Prism.xcodeproj \
+            -scheme "Prism" \
+            -destination "generic/platform=macOS" \
+            CODE_SIGN_IDENTITY="" \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGNING_ALLOWED=NO \
+            DEVELOPMENT_TEAM=""
+
+      - name: Ad-hoc Sign & Package Prism-macOS.zip
+        run: |
+          APP_PATH="build/Build/Products/Release/Prism.app"
+          if [ ! -d "$APP_PATH" ]; then
+            echo "::error::Prism.app not found at $APP_PATH"
+            ls -la build/Build/Products || true
+            exit 1
+          fi
+          codesign --force --deep --sign - --entitlements Prism/Supporting/Prism.entitlements "$APP_PATH"
+          ditto -c -k --keepParent "$APP_PATH" Prism-macOS.zip
+          ls -lh Prism-macOS.zip
+
+      - name: Upload Prism-macOS.zip Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: Prism-macOS-Universal
+          path: Prism-macOS.zip
+          if-no-files-found: error

@@ -1,0 +1,208 @@
+import Foundation
+import Observation
+
+/// Central user configuration & modular feature switchboard for Prism.
+/// Disabling any module immediately notifies its service to release timers and memory.
+@MainActor
+@Observable
+public final class PrismSettings {
+    public static let shared = PrismSettings()
+
+    private let defaults = UserDefaults.standard
+
+    // MARK: - 7 Modular Feature Switches
+
+    public var isCaptureEnabled: Bool {
+        didSet { defaults.set(isCaptureEnabled, forKey: Keys.captureEnabled); onModuleToggle?() }
+    }
+    public var isRecorderEnabled: Bool {
+        didSet { defaults.set(isRecorderEnabled, forKey: Keys.recorderEnabled); onModuleToggle?() }
+    }
+    public var isClipboardEnabled: Bool {
+        didSet { defaults.set(isClipboardEnabled, forKey: Keys.clipboardEnabled); onModuleToggle?() }
+    }
+    public var isArchiveEnabled: Bool {
+        didSet { defaults.set(isArchiveEnabled, forKey: Keys.archiveEnabled); onModuleToggle?() }
+    }
+    public var isImageViewerEnabled: Bool {
+        didSet { defaults.set(isImageViewerEnabled, forKey: Keys.imageViewerEnabled); onModuleToggle?() }
+    }
+    public var isPDFToolkitEnabled: Bool {
+        didSet { defaults.set(isPDFToolkitEnabled, forKey: Keys.pdfToolkitEnabled); onModuleToggle?() }
+    }
+    public var isWellnessEnabled: Bool {
+        didSet { defaults.set(isWellnessEnabled, forKey: Keys.wellnessEnabled); onModuleToggle?() }
+    }
+
+    // MARK: - Onboarding & File Takeover
+
+    public var hasCompletedOnboarding: Bool {
+        didSet { defaults.set(hasCompletedOnboarding, forKey: Keys.completedOnboarding) }
+    }
+    public var archiveDoubleClickAction: ArchiveDoubleClickAction {
+        didSet { defaults.set(archiveDoubleClickAction.rawValue, forKey: Keys.archiveAction) }
+    }
+    public var stripMacMetadataOnCompress: Bool {
+        didSet { defaults.set(stripMacMetadataOnCompress, forKey: Keys.stripMacMetadata) }
+    }
+
+    // MARK: - Clipboard Preferences
+
+    public var clipboardRetentionDays: Int {
+        didSet { defaults.set(clipboardRetentionDays, forKey: Keys.clipboardRetentionDays) }
+    }
+    public var clipboardMaxItems: Int {
+        didSet { defaults.set(clipboardMaxItems, forKey: Keys.clipboardMaxItems) }
+    }
+    public var ignoredClipboardBundleIDs: [String] {
+        didSet { defaults.set(ignoredClipboardBundleIDs, forKey: Keys.ignoredBundleIDs) }
+    }
+
+    // MARK: - Recorder Preferences
+
+    public var recorderFPS: Int {
+        didSet { defaults.set(recorderFPS, forKey: Keys.recorderFPS) }
+    }
+    public var recordSystemAudio: Bool {
+        didSet { defaults.set(recordSystemAudio, forKey: Keys.recordSystemAudio) }
+    }
+    public var recordMicrophone: Bool {
+        didSet { defaults.set(recordMicrophone, forKey: Keys.recordMicrophone) }
+    }
+    public var showKeystrokeHUDDuringRecording: Bool {
+        didSet { defaults.set(showKeystrokeHUDDuringRecording, forKey: Keys.showKeystrokeHUD) }
+    }
+
+    // MARK: - Wellness & Break Reminder Preferences
+
+    public var microBreakIntervalMinutes: Int {
+        didSet { defaults.set(microBreakIntervalMinutes, forKey: Keys.microBreakInterval) }
+    }
+    public var microBreakDurationSeconds: Int {
+        didSet { defaults.set(microBreakDurationSeconds, forKey: Keys.microBreakDuration) }
+    }
+    public var macroBreakIntervalMinutes: Int {
+        didSet { defaults.set(macroBreakIntervalMinutes, forKey: Keys.macroBreakInterval) }
+    }
+    public var macroBreakDurationMinutes: Int {
+        didSet { defaults.set(macroBreakDurationMinutes, forKey: Keys.macroBreakDuration) }
+    }
+    public var strictBreakMode: Bool {
+        didSet { defaults.set(strictBreakMode, forKey: Keys.strictBreakMode) }
+    }
+    public var idleThresholdSeconds: Int {
+        didSet { defaults.set(idleThresholdSeconds, forKey: Keys.idleThreshold) }
+    }
+
+    public var saveDirectoryURL: URL {
+        didSet { defaults.set(saveDirectoryURL.path, forKey: Keys.saveDirectory) }
+    }
+
+    public var onModuleToggle: (() -> Void)?
+
+    public enum ArchiveDoubleClickAction: String, CaseIterable, Sendable {
+        case previewBrowser = "preview"
+        case smartExtract = "extract"
+
+        public var title: String {
+            switch self {
+            case .previewBrowser: return "打开免解压目录预览器"
+            case .smartExtract: return "直接智能防散落解压到同目录"
+            }
+        }
+    }
+
+    private enum Keys {
+        static let captureEnabled = "prism.module.capture"
+        static let recorderEnabled = "prism.module.recorder"
+        static let clipboardEnabled = "prism.module.clipboard"
+        static let archiveEnabled = "prism.module.archive"
+        static let imageViewerEnabled = "prism.module.imageViewer"
+        static let pdfToolkitEnabled = "prism.module.pdfToolkit"
+        static let wellnessEnabled = "prism.module.wellness"
+        static let completedOnboarding = "prism.onboarding.completed"
+        static let archiveAction = "prism.archive.doubleClickAction"
+        static let stripMacMetadata = "prism.archive.stripMacMetadata"
+        static let clipboardRetentionDays = "prism.clipboard.retentionDays"
+        static let clipboardMaxItems = "prism.clipboard.maxItems"
+        static let ignoredBundleIDs = "prism.clipboard.ignoredBundleIDs"
+        static let recorderFPS = "prism.recorder.fps"
+        static let recordSystemAudio = "prism.recorder.systemAudio"
+        static let recordMicrophone = "prism.recorder.microphone"
+        static let showKeystrokeHUD = "prism.recorder.keystrokeHUD"
+        static let microBreakInterval = "prism.wellness.microInterval"
+        static let microBreakDuration = "prism.wellness.microDuration"
+        static let macroBreakInterval = "prism.wellness.macroInterval"
+        static let macroBreakDuration = "prism.wellness.macroDuration"
+        static let strictBreakMode = "prism.wellness.strictMode"
+        static let idleThreshold = "prism.wellness.idleThreshold"
+        static let saveDirectory = "prism.general.saveDirectory"
+    }
+
+    private init() {
+        defaults.register(defaults: [
+            Keys.captureEnabled: true,
+            Keys.recorderEnabled: true,
+            Keys.clipboardEnabled: true,
+            Keys.archiveEnabled: true,
+            Keys.imageViewerEnabled: true,
+            Keys.pdfToolkitEnabled: true,
+            Keys.wellnessEnabled: true,
+            Keys.completedOnboarding: false,
+            Keys.archiveAction: ArchiveDoubleClickAction.previewBrowser.rawValue,
+            Keys.stripMacMetadata: true,
+            Keys.clipboardRetentionDays: 30,
+            Keys.clipboardMaxItems: 500,
+            Keys.ignoredBundleIDs: [
+                "com.apple.Passwords",
+                "com.apple.keychainaccess",
+                "com.1password.1password",
+                "com.bitwarden.desktop"
+            ],
+            Keys.recorderFPS: 60,
+            Keys.recordSystemAudio: true,
+            Keys.recordMicrophone: false,
+            Keys.showKeystrokeHUD: true,
+            Keys.microBreakInterval: 20,
+            Keys.microBreakDuration: 20,
+            Keys.macroBreakInterval: 55,
+            Keys.macroBreakDuration: 5,
+            Keys.strictBreakMode: false,
+            Keys.idleThreshold: 180
+        ])
+
+        self.isCaptureEnabled = defaults.bool(forKey: Keys.captureEnabled)
+        self.isRecorderEnabled = defaults.bool(forKey: Keys.recorderEnabled)
+        self.isClipboardEnabled = defaults.bool(forKey: Keys.clipboardEnabled)
+        self.isArchiveEnabled = defaults.bool(forKey: Keys.archiveEnabled)
+        self.isImageViewerEnabled = defaults.bool(forKey: Keys.imageViewerEnabled)
+        self.isPDFToolkitEnabled = defaults.bool(forKey: Keys.pdfToolkitEnabled)
+        self.isWellnessEnabled = defaults.bool(forKey: Keys.wellnessEnabled)
+        self.hasCompletedOnboarding = defaults.bool(forKey: Keys.completedOnboarding)
+        self.archiveDoubleClickAction = ArchiveDoubleClickAction(
+            rawValue: defaults.string(forKey: Keys.archiveAction) ?? ""
+        ) ?? .previewBrowser
+        self.stripMacMetadataOnCompress = defaults.bool(forKey: Keys.stripMacMetadata)
+        self.clipboardRetentionDays = defaults.integer(forKey: Keys.clipboardRetentionDays)
+        self.clipboardMaxItems = defaults.integer(forKey: Keys.clipboardMaxItems)
+        self.ignoredClipboardBundleIDs = defaults.stringArray(forKey: Keys.ignoredBundleIDs) ?? []
+        self.recorderFPS = defaults.integer(forKey: Keys.recorderFPS)
+        self.recordSystemAudio = defaults.bool(forKey: Keys.recordSystemAudio)
+        self.recordMicrophone = defaults.bool(forKey: Keys.recordMicrophone)
+        self.showKeystrokeHUDDuringRecording = defaults.bool(forKey: Keys.showKeystrokeHUD)
+        self.microBreakIntervalMinutes = defaults.integer(forKey: Keys.microBreakInterval)
+        self.microBreakDurationSeconds = defaults.integer(forKey: Keys.microBreakDuration)
+        self.macroBreakIntervalMinutes = defaults.integer(forKey: Keys.macroBreakInterval)
+        self.macroBreakDurationMinutes = defaults.integer(forKey: Keys.macroBreakDuration)
+        self.strictBreakMode = defaults.bool(forKey: Keys.strictBreakMode)
+        self.idleThresholdSeconds = defaults.integer(forKey: Keys.idleThreshold)
+
+        if let savedPath = defaults.string(forKey: Keys.saveDirectory) {
+            self.saveDirectoryURL = URL(fileURLWithPath: savedPath)
+        } else {
+            let desktop = FileManager.default.urls(for: .desktopDirectory, in: .userDomainMask).first
+                ?? URL(fileURLWithPath: NSHomeDirectory())
+            self.saveDirectoryURL = desktop.appendingPathComponent("Prism Captures", isDirectory: true)
+        }
+    }
+}

@@ -1,0 +1,81 @@
+# XcodeGen spec — generate Xcode project on macOS 26+ with: xcodegen generate
+name: Prism
+options:
+  bundleIdPrefix: com.anymoice
+  deploymentTarget:
+    macOS: "26.0"
+  createIntermediateGroups: true
+  developmentLanguage: zh-Hans
+  groupSortPosition: top
+
+settings:
+  base:
+    SWIFT_VERSION: "6.0"
+    MACOSX_DEPLOYMENT_TARGET: "26.0"
+    MARKETING_VERSION: "0.1.0"
+    CURRENT_PROJECT_VERSION: "1"
+    ENABLE_APP_SANDBOX: NO
+    ENABLE_HARDENED_RUNTIME: YES
+    ENABLE_USER_SCRIPT_SANDBOXING: NO
+    DEAD_CODE_STRIPPING: YES
+    DEVELOPMENT_TEAM: ""
+
+targets:
+  Prism:
+    type: application
+    platform: macOS
+    sources:
+      - path: Prism
+        excludes:
+          - Supporting/Prism.entitlements
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.anymoice.Prism
+        PRODUCT_NAME: Prism
+        CODE_SIGN_ENTITLEMENTS: Prism/Supporting/Prism.entitlements
+        INFOPLIST_KEY_LSApplicationCategoryType: "public.app-category.utilities"
+        GENERATE_INFOPLIST_FILE: NO
+        INFOPLIST_FILE: Prism/Supporting/Info.plist
+        LD_RUNPATH_SEARCH_PATHS: "$(inherited) @executable_path/../Frameworks"
+    dependencies:
+      - sdk: AppKit.framework
+      - sdk: SwiftUI.framework
+      - sdk: ScreenCaptureKit.framework
+      - sdk: AVFoundation.framework
+      - sdk: VideoToolbox.framework
+      - sdk: Vision.framework
+      - sdk: VisionKit.framework
+      - sdk: PDFKit.framework
+      - sdk: Quartz.framework
+      - sdk: Charts.framework
+      - sdk: UniformTypeIdentifiers.framework
+      - sdk: AppleArchive.framework
+      - sdk: Compression.framework
+      - sdk: Carbon.framework
+      - sdk: IOKit.framework
+      - sdk: UserNotifications.framework
+      - sdk: libsqlite3.tbd
+
+  PrismTests:
+    type: bundle.unit-test
+    platform: macOS
+    sources:
+      - path: PrismTests
+    dependencies:
+      - target: Prism
+    settings:
+      base:
+        GENERATE_INFOPLIST_FILE: YES
+        BUNDLE_LOADER: "$(TEST_HOST)"
+        TEST_HOST: "$(BUILT_PRODUCTS_DIR)/Prism.app/Contents/MacOS/Prism"
+
+schemes:
+  Prism:
+    build:
+      targets:
+        Prism: all
+        PrismTests: [test]
+    test:
+      targets:
+        - PrismTests
+
