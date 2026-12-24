@@ -1,8 +1,8 @@
 import AppKit
 import Carbon
 
-/// System-wide low-latency hotkey manager backed by Carbon `RegisterEventHotKey`.
-/// Works globally across all Spaces without requiring Accessibility or Input Monitoring TCC prompts.
+/// System-wide low-latency hotkey manager backed by Carbon `RegisterEventHotKey`
+/// PLUS 1Capture-style Double-Tap Modifier Key trigger (e.g., double-tap Option ⌥ to open unified capture).
 @MainActor
 public final class GlobalHotKeyCenter {
     public static let shared = GlobalHotKeyCenter()
@@ -17,7 +17,7 @@ public final class GlobalHotKeyCenter {
 
         public var label: String {
             switch self {
-            case .captureArea: return "区域截图 (⌥A)"
+            case .captureArea: return "全能截图 / 录屏 / 长截图统一入口 (⌥A / 双击⌥)"
             case .captureWindow: return "窗口截图 (⌥W)"
             case .captureOCR: return "截图识字 OCR (⌥O)"
             case .toggleRecorder: return "开始/停止录屏 (⌥R)"
@@ -43,6 +43,13 @@ public final class GlobalHotKeyCenter {
     private var eventHandlerRef: EventHandlerRef?
     private var registeredRefs: [Action: EventHotKeyRef] = [:]
     private let signature: OSType = 0x5052534D // 'PRSM'
+
+    // Double-tap modifier detection state
+    private var flagsMonitor: Any?
+    private var localFlagsMonitor: Any?
+    private var keyDownMonitor: Any?
+    private var lastModifierPressTime: TimeInterval = 0
+    private var modifierWasDownAlone: Bool = false
 
     private init() {}
 
@@ -101,6 +108,58 @@ public final class GlobalHotKeyCenter {
                 registeredRefs[action] = ref
             }
         }
+
+        if settings.isCaptureEnabled && settings.doubleTapModifier != .disabled {
+            installDoubleTapModifierMonitor()
+        }
+    }
+
+    private func installDoubleTapModifierMonitor() {
+        flagsMonitor = NSEvent.addGlobalMonitorForEvents(matching: .flagsChanged) { [weak self] event in
+            Task { @MainActor in
+                self?.handleFlagsChanged(event)
+            }
+        }
+        localFlagsMonitor = NSEvent.addLocalMonitorForEvents(matching: .flagsChanged) { [weak self] event in
+            self?.handleFlagsChanged(event)
+            return event
+        }
+        keyDownMonitor = NSEvent.addGlobalMonitorForEvents(matching: .keyDown) { [weak self] _ in
+            Task { @MainActor in
+                // Cancel double-tap if another regular key was pressed between modifier taps
+                self?.modifierWasDownAlone = false
+                self?.lastModifierPressTime = 0
+            }
+        }
+    }
+
+    private func handleFlagsChanged(_ event: NSEvent) {
+        let mode = PrismSettings.shared.doubleTapModifier
+        guard mode != .disabled else { return }
+
+        let targetFlag: NSEvent.ModifierFlags
+        switch mode {
+        case .option: targetFlag = .option
+        case .command: targetFlag = .command
+        case .control: targetFlag = .control
+        case .disabled: return
+        }
+
+        let cleanFlags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
+        if cleanFlags == targetFlag {
+            modifierWasDownAlone = true
+        } else if cleanFlags.isEmpty && modifierWasDownAlone {
+            modifierWasDownAlone = false
+            let now = ProcessInfo.processInfo.systemUptime
+            if now - lastModifierPressTime < 0.34 {
+                lastModifierPressTime = 0
+                onTrigger?(.captureArea)
+            } else {
+                lastModifierPressTime = now
+            }
+        } else {
+            modifierWasDownAlone = false
+        }
     }
 
     private func isActionEnabled(_ action: Action, settings: PrismSettings) -> Bool {
@@ -124,6 +183,18 @@ public final class GlobalHotKeyCenter {
         if let eventHandlerRef {
             RemoveEventHandler(eventHandlerRef)
             self.eventHandlerRef = nil
+        }
+        if let flagsMonitor {
+            NSEvent.removeMonitor(flagsMonitor)
+            self.flagsMonitor = nil
+        }
+        if let localFlagsMonitor {
+            NSEvent.removeMonitor(localFlagsMonitor)
+            self.localFlagsMonitor = nil
+        }
+        if let keyDownMonitor {
+            NSEvent.removeMonitor(keyDownMonitor)
+            self.keyDownMonitor = nil
         }
     }
 }

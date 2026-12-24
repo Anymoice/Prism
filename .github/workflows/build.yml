@@ -137,7 +137,7 @@ jobs:
         run: |
           TAG_NAME="${GITHUB_REF_NAME}"
           if [[ "$TAG_NAME" != v* ]]; then
-            TAG_NAME="v0.1.0"
+            TAG_NAME="v0.2.0"
           fi
           if gh release view "$TAG_NAME" >/dev/null 2>&1; then
             gh release upload "$TAG_NAME" Prism.dmg Prism-macOS.zip --clobber

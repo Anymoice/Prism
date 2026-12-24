@@ -32,12 +32,17 @@ public struct MenuBarHubView: View {
                     Label("桌面有 \(pinned.activePanels.count) 张置顶贴图", systemImage: "pin.fill")
                         .font(.caption.weight(.medium))
                     Spacer()
-                    Button("恢复鼠标点击") {
+                    Button(pinned.allHidden ? "全部显示" : "全部隐藏") {
+                        pinned.toggleHideShowAll()
+                    }
+                    .buttonStyle(.glass)
+                    .controlSize(.mini)
+                    Button("解锁穿透") {
                         pinned.unlockAllClickThroughPanels()
                     }
                     .buttonStyle(.glass)
                     .controlSize(.mini)
-                    Button("全部关闭") {
+                    Button("全关") {
                         pinned.closeAll()
                     }
                     .buttonStyle(.glass)

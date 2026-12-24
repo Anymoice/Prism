@@ -27,6 +27,9 @@ public final class ScreenRecorderEngine: NSObject {
     public var showCameraOverlay: Bool = false {
         didSet { syncCameraOverlay() }
     }
+    public var isLiveDrawingActive: Bool {
+        liveAnnotationOverlay.isDrawingModeActive
+    }
 
     private var scStream: SCStream?
     private var streamDelegateProxy: StreamSampleForwarder?
@@ -40,6 +43,10 @@ public final class ScreenRecorderEngine: NSObject {
     private var timerTask: Task<Void, Never>?
     private var currentOutputURL: URL?
 
+    private let countdownOverlay = RecordingCountdownOverlay()
+    private let mouseFeedbackOverlay = MouseClickFeedbackOverlay()
+    public let liveAnnotationOverlay = LiveVideoAnnotationOverlay()
+
     private override init() {
         super.init()
     }
@@ -48,8 +55,21 @@ public final class ScreenRecorderEngine: NSObject {
         if isRecording {
             Task { await stopRecording() }
         } else {
-            Task { await startRecordingFullScreen() }
+            Task { await startRecordingWithCountdown(cropRect: nil) }
         }
+    }
+
+    public func startRecordingWithCountdown(cropRect: CGRect? = nil) async {
+        guard PrismSettings.shared.isRecorderEnabled, !isRecording else { return }
+        guard PermissionsCenter.shared.requestScreenCaptureIfNeeded() else {
+            PermissionsCenter.shared.openSystemSettingsPane("Privacy_ScreenCapture")
+            return
+        }
+        let countdown = PrismSettings.shared.recorderCountdownSeconds
+        if countdown > 0 {
+            await countdownOverlay.run(seconds: countdown)
+        }
+        await startRecordingFullScreen(cropRect: cropRect)
     }
 
     public func startRecordingFullScreen(cropRect: CGRect? = nil) async {
@@ -74,6 +94,10 @@ public final class ScreenRecorderEngine: NSObject {
             self.currentOutputURL = outURL
 
             presentRecorderHUD()
+            mouseFeedbackOverlay.start(
+                showClicks: settings.showMouseClickEffects,
+                showHalo: settings.showCursorHaloDuringRecording
+            )
             if showCameraOverlay {
                 syncCameraOverlay()
             }
@@ -84,7 +108,6 @@ public final class ScreenRecorderEngine: NSObject {
             let shareable = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
             guard let display = shareable.displays.first else { return }
 
-            // Exclude our own Recorder HUD capsule so controls remain invisible in the recorded video
             let hudWindowNumber = hudPanel?.windowNumber
             let excludedWindows = shareable.windows.filter { win in
                 if let hudWindowNumber, Int(win.windowID) == hudWindowNumber {
@@ -164,6 +187,7 @@ public final class ScreenRecorderEngine: NSObject {
         scStream = nil
 
         let finalURL = currentOutputURL
+        let formatUsed = selectedFormat
         if let proxy = streamDelegateProxy {
             await proxy.finishWriting()
         }
@@ -172,7 +196,11 @@ public final class ScreenRecorderEngine: NSObject {
         await cleanupAfterStop()
 
         if let finalURL, FileManager.default.fileExists(atPath: finalURL.path) {
-            NSWorkspace.shared.activateFileViewerSelecting([finalURL])
+            if formatUsed == .mp4 {
+                RecordingTrimStudioCoordinator.shared.openStudio(for: finalURL)
+            } else {
+                NSWorkspace.shared.activateFileViewerSelecting([finalURL])
+            }
         }
     }
 
@@ -182,6 +210,8 @@ public final class ScreenRecorderEngine: NSObject {
         timerTask?.cancel()
         hudPanel?.close()
         hudPanel = nil
+        mouseFeedbackOverlay.stop()
+        liveAnnotationOverlay.teardown()
         teardownCameraOverlay()
         teardownKeystrokeHUD()
     }
@@ -544,10 +574,11 @@ private final class StreamSampleForwarder: NSObject, SCStreamOutput, @unchecked 
 
 private struct RecorderHUDCapsuleView: View {
     private let recorder = ScreenRecorderEngine.shared
+    @State private var drawingActive = false
 
     var body: some View {
-        GlassEffectContainer(spacing: 10) {
-            HStack(spacing: 10) {
+        GlassEffectContainer(spacing: 8) {
+            HStack(spacing: 8) {
                 Circle()
                     .fill(recorder.isPaused ? Color.orange : Color.red)
                     .frame(width: 9, height: 9)
@@ -562,6 +593,29 @@ private struct RecorderHUDCapsuleView: View {
                 }
                 .buttonStyle(.glass)
                 .controlSize(.small)
+                .help("暂停 / 继续")
+
+                Button {
+                    recorder.liveAnnotationOverlay.toggleDrawingMode()
+                    drawingActive = recorder.isLiveDrawingActive
+                } label: {
+                    Image(systemName: drawingActive ? "pencil.tip.crop.circle.fill" : "pencil.tip.crop.circle")
+                }
+                .buttonStyle(.glass)
+                .tint(drawingActive ? .cyan : nil)
+                .controlSize(.small)
+                .help("录屏实时画板标注")
+
+                if drawingActive || !recorder.liveAnnotationOverlay.store.strokes.isEmpty {
+                    Button {
+                        recorder.liveAnnotationOverlay.clearAllStrokes()
+                    } label: {
+                        Image(systemName: "eraser")
+                    }
+                    .buttonStyle(.glass)
+                    .controlSize(.small)
+                    .help("清空屏幕笔迹")
+                }
 
                 Button {
                     recorder.showCameraOverlay.toggle()

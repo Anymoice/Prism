@@ -72,6 +72,44 @@ public final class PrismSettings {
     public var showKeystrokeHUDDuringRecording: Bool {
         didSet { defaults.set(showKeystrokeHUDDuringRecording, forKey: Keys.showKeystrokeHUD) }
     }
+    public var recorderCountdownSeconds: Int {
+        didSet { defaults.set(recorderCountdownSeconds, forKey: Keys.recorderCountdown) }
+    }
+    public var showMouseClickEffects: Bool {
+        didSet { defaults.set(showMouseClickEffects, forKey: Keys.showClickEffects) }
+    }
+    public var showCursorHaloDuringRecording: Bool {
+        didSet { defaults.set(showCursorHaloDuringRecording, forKey: Keys.showCursorHalo) }
+    }
+
+    // MARK: - 1Capture Unified Capture Preferences
+
+    public enum DoubleTapModifier: String, CaseIterable, Identifiable, Sendable {
+        case disabled = "off"
+        case option = "option"
+        case command = "command"
+        case control = "control"
+
+        public var id: String { rawValue }
+        public var title: String {
+            switch self {
+            case .disabled: return "关闭"
+            case .option: return "双击 Option (⌥)"
+            case .command: return "双击 Command (⌘)"
+            case .control: return "双击 Control (⌃)"
+            }
+        }
+    }
+
+    public var doubleTapModifier: DoubleTapModifier {
+        didSet { defaults.set(doubleTapModifier.rawValue, forKey: Keys.doubleTapModifier); onModuleToggle?() }
+    }
+    public var screenshotOnePixelBorder: Bool {
+        didSet { defaults.set(screenshotOnePixelBorder, forKey: Keys.onePixelBorder) }
+    }
+    public var defaultWatermarkText: String {
+        didSet { defaults.set(defaultWatermarkText, forKey: Keys.watermarkText) }
+    }
 
     // MARK: - Wellness & Break Reminder Preferences
 
@@ -130,6 +168,12 @@ public final class PrismSettings {
         static let recordSystemAudio = "prism.recorder.systemAudio"
         static let recordMicrophone = "prism.recorder.microphone"
         static let showKeystrokeHUD = "prism.recorder.keystrokeHUD"
+        static let recorderCountdown = "prism.recorder.countdown"
+        static let showClickEffects = "prism.recorder.clickEffects"
+        static let showCursorHalo = "prism.recorder.cursorHalo"
+        static let doubleTapModifier = "prism.capture.doubleTapModifier"
+        static let onePixelBorder = "prism.capture.onePixelBorder"
+        static let watermarkText = "prism.capture.watermarkText"
         static let microBreakInterval = "prism.wellness.microInterval"
         static let microBreakDuration = "prism.wellness.microDuration"
         static let macroBreakInterval = "prism.wellness.macroInterval"
@@ -163,6 +207,12 @@ public final class PrismSettings {
             Keys.recordSystemAudio: true,
             Keys.recordMicrophone: false,
             Keys.showKeystrokeHUD: true,
+            Keys.recorderCountdown: 3,
+            Keys.showClickEffects: true,
+            Keys.showCursorHalo: false,
+            Keys.doubleTapModifier: DoubleTapModifier.option.rawValue,
+            Keys.onePixelBorder: false,
+            Keys.watermarkText: "Captured with Prism",
             Keys.microBreakInterval: 20,
             Keys.microBreakDuration: 20,
             Keys.macroBreakInterval: 55,
@@ -190,6 +240,14 @@ public final class PrismSettings {
         self.recordSystemAudio = defaults.bool(forKey: Keys.recordSystemAudio)
         self.recordMicrophone = defaults.bool(forKey: Keys.recordMicrophone)
         self.showKeystrokeHUDDuringRecording = defaults.bool(forKey: Keys.showKeystrokeHUD)
+        self.recorderCountdownSeconds = defaults.integer(forKey: Keys.recorderCountdown)
+        self.showMouseClickEffects = defaults.bool(forKey: Keys.showClickEffects)
+        self.showCursorHaloDuringRecording = defaults.bool(forKey: Keys.showCursorHalo)
+        self.doubleTapModifier = DoubleTapModifier(
+            rawValue: defaults.string(forKey: Keys.doubleTapModifier) ?? ""
+        ) ?? .option
+        self.screenshotOnePixelBorder = defaults.bool(forKey: Keys.onePixelBorder)
+        self.defaultWatermarkText = defaults.string(forKey: Keys.watermarkText) ?? "Captured with Prism"
         self.microBreakIntervalMinutes = defaults.integer(forKey: Keys.microBreakInterval)
         self.microBreakDurationSeconds = defaults.integer(forKey: Keys.microBreakDuration)
         self.macroBreakIntervalMinutes = defaults.integer(forKey: Keys.macroBreakInterval)

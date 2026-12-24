@@ -39,6 +39,9 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegat
         PrismSettings.shared.onModuleToggle = { [weak self] in
             self?.syncAllBackgroundModules()
         }
+        ClipboardService.shared.onOpenSettings = { [weak self] in
+            self?.openMainWorkspace(section: .settings)
+        }
 
         if !PrismSettings.shared.hasCompletedOnboarding {
             presentOnboardingWindow()

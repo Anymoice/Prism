@@ -1,17 +1,25 @@
 import AppKit
 import SwiftUI
 
-/// Non-activating Liquid Glass Clipboard Quick Panel (`⌥V`) with instant search, category chips,
-/// live image/color previews, Pin-to-Screen bridge, and direct auto-paste.
+/// Two-pane Liquid Glass Clipboard Center designed to match the exact visual hierarchy:
+/// - Top search capsule + count pill + clear/settings buttons
+/// - Category filter pills (全部 / 收藏 / 文本 / 图片 / 文件) + Source App dropdown + Target App indicator
+/// - Left scrollable list with source app icon + type corner badge + 原格式 pill + ⌘1-9 + relative time
+/// - Right rich detail preview pane (Link domain card + Open in Browser, Image preview + Pin/OCR, Color swatch, File reveal)
+/// - Full keyboard shortcuts: ↑↓ select, ↩ paste original, ⌥↩ paste plain, ⌘1-9 quick paste, ⌘P favorite, ⌘⌫ delete, Tab switch tab, Esc close
 public struct ClipboardQuickPanelView: View {
     private let service = ClipboardService.shared
 
     public var onSelectPaste: ((ClipboardEntry, Bool) -> Void)?
+    public var onCopyOnly: ((ClipboardEntry) -> Void)?
+    public var onOpenSettings: (() -> Void)?
     public var onClose: (() -> Void)?
 
     @State private var query: String = ""
     @State private var selectedFilter: FilterTab = .all
+    @State private var selectedSourceApp: String? = nil
     @State private var selectedID: String?
+    @FocusState private var isSearchFocused: Bool
 
     public enum FilterTab: String, CaseIterable, Identifiable {
         case all = "全部"
@@ -19,17 +27,19 @@ public struct ClipboardQuickPanelView: View {
         case text = "文本"
         case image = "图片"
         case file = "文件"
-        case link = "链接"
-        case color = "色值"
 
         public var id: String { rawValue }
     }
 
     public init(
         onSelectPaste: ((ClipboardEntry, Bool) -> Void)? = nil,
+        onCopyOnly: ((ClipboardEntry) -> Void)? = nil,
+        onOpenSettings: (() -> Void)? = nil,
         onClose: (() -> Void)? = nil
     ) {
         self.onSelectPaste = onSelectPaste
+        self.onCopyOnly = onCopyOnly
+        self.onOpenSettings = onOpenSettings
         self.onClose = onClose
     }
 
@@ -39,13 +49,16 @@ public struct ClipboardQuickPanelView: View {
             switch selectedFilter {
             case .all: matchesTab = true
             case .pinned: matchesTab = item.isPinned
-            case .text: matchesTab = item.kind == .text
-            case .image: matchesTab = item.kind == .image
-            case .file: matchesTab = item.kind == .file
-            case .link: matchesTab = item.kind == .link
-            case .color: matchesTab = item.kind == .color
+            case .text: matchesTab = (item.kind == .text || item.kind == .link || item.kind == .color)
+            case .image: matchesTab = (item.kind == .image)
+            case .file: matchesTab = (item.kind == .file)
             }
             guard matchesTab else { return false }
+
+            if let srcFilter = selectedSourceApp, item.sourceAppName != srcFilter {
+                return false
+            }
+
             let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !trimmed.isEmpty else { return true }
             if item.previewTitle.localizedCaseInsensitiveContains(trimmed) { return true }
@@ -55,42 +68,94 @@ public struct ClipboardQuickPanelView: View {
         }
     }
 
-    public var body: some View {
-        VStack(spacing: 10) {
-            searchAndFilterHeader
-
-            if filteredItems.isEmpty {
-                ContentUnavailableView(
-                    "暂无匹配的剪贴板记录",
-                    systemImage: "clipboard",
-                    description: Text("已自动忽略密码与隐私剪贴板条目")
-                )
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
-            } else {
-                ScrollView {
-                    LazyVStack(spacing: 6) {
-                        ForEach(Array(filteredItems.enumerated()), id: \.element.id) { index, entry in
-                            clipboardRow(entry: entry, shortcutIndex: index < 9 ? index + 1 : nil)
-                        }
-                    }
-                    .padding(.horizontal, 12)
-                    .padding(.bottom, 10)
-                }
-            }
-
-            footerBar
+    private var selectedEntry: ClipboardEntry? {
+        if let selectedID, let found = filteredItems.first(where: { $0.id == selectedID }) {
+            return found
         }
-        .padding(.top, 12)
+        return filteredItems.first
     }
 
-    private var searchAndFilterHeader: some View {
-        VStack(spacing: 8) {
-            HStack(spacing: 10) {
+    public var body: some View {
+        VStack(spacing: 0) {
+            topSearchRow
+                .padding(.horizontal, 16)
+                .padding(.top, 14)
+                .padding(.bottom, 10)
+
+            filterAndTargetRow
+                .padding(.horizontal, 16)
+                .padding(.bottom, 12)
+
+            Divider()
+                .opacity(0.35)
+
+            HStack(spacing: 12) {
+                leftListPane
+                    .frame(minWidth: 330, idealWidth: 365, maxWidth: 400)
+
+                rightDetailPane
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+            }
+            .padding(14)
+
+            Divider()
+                .opacity(0.35)
+
+            bottomKeyboardLegendBar
+                .padding(.horizontal, 16)
+                .padding(.vertical, 9)
+        }
+        .onAppear {
+            if selectedID == nil {
+                selectedID = filteredItems.first?.id
+            }
+            isSearchFocused = true
+        }
+        .onChange(of: filteredItems.map(\.id)) { _, ids in
+            if let cur = selectedID, !ids.contains(cur) {
+                selectedID = ids.first
+            } else if selectedID == nil {
+                selectedID = ids.first
+            }
+        }
+        .onKeyPress(.downArrow) {
+            moveSelection(delta: 1)
+            return .handled
+        }
+        .onKeyPress(.upArrow) {
+            moveSelection(delta: -1)
+            return .handled
+        }
+        .onKeyPress(.return) {
+            guard let entry = selectedEntry else { return .ignored }
+            let isOption = NSEvent.modifierFlags.contains(.option)
+            triggerPaste(entry: entry, plainOnly: isOption)
+            return .handled
+        }
+        .onKeyPress(.tab) {
+            cycleFilterTab()
+            return .handled
+        }
+        .onKeyPress(.escape) {
+            onClose?()
+            return .handled
+        }
+        .background(keyboardShortcutBridges)
+    }
+
+    // MARK: - Top Row (Search + Count + Clear + Settings)
+
+    private var topSearchRow: some View {
+        HStack(spacing: 10) {
+            HStack(spacing: 8) {
                 Image(systemName: "magnifyingglass")
-                    .foregroundStyle(.secondary)
-                TextField("搜索剪贴板历史、来源应用或链接...", text: $query)
+                    .foregroundStyle(.blue)
+                    .font(.system(size: 14, weight: .semibold))
+
+                TextField("搜索剪贴板文字、链接、#HEX 色值、文件名或来源应用...", text: $query)
                     .textFieldStyle(.plain)
-                    .font(.body)
+                    .font(.system(size: 13.5))
+                    .focused($isSearchFocused)
 
                 if !query.isEmpty {
                     Button {
@@ -101,181 +166,647 @@ public struct ClipboardQuickPanelView: View {
                     }
                     .buttonStyle(.plain)
                 }
-
-                if let onClose {
-                    Button(action: onClose) {
-                        Text("Esc")
-                            .font(.caption2.monospaced())
-                    }
-                    .buttonStyle(.glass)
-                    .controlSize(.small)
-                }
             }
-            .padding(.horizontal, 14)
+            .padding(.horizontal, 12)
+            .padding(.vertical, 8)
+            .background(
+                RoundedRectangle(cornerRadius: 12, style: .continuous)
+                    .fill(.primary.opacity(0.08))
+            )
 
-            ScrollView(.horizontal, showsIndicators: false) {
-                GlassEffectContainer(spacing: 6) {
-                    HStack(spacing: 6) {
-                        ForEach(FilterTab.allCases) { tab in
-                            Button(tab.rawValue) {
-                                selectedFilter = tab
-                            }
-                            .buttonStyle(.glass)
-                            .tint(selectedFilter == tab ? .accentColor : nil)
-                            .controlSize(.small)
-                        }
-                    }
-                    .padding(.horizontal, 14)
-                }
+            Text("共 \(service.items.count) 条")
+                .font(.system(size: 12, weight: .semibold))
+                .foregroundStyle(.blue)
+                .padding(.horizontal, 12)
+                .padding(.vertical, 7)
+                .background(Capsule().fill(.primary.opacity(0.08)))
+
+            Button {
+                service.clearUnpinned()
+            } label: {
+                Image(systemName: "trash")
+                    .frame(width: 30, height: 30)
             }
+            .buttonStyle(.glass)
+            .help("清空所有未收藏记录")
+
+            Button {
+                onOpenSettings?()
+            } label: {
+                Image(systemName: "gearshape")
+                    .frame(width: 30, height: 30)
+            }
+            .buttonStyle(.glass)
+            .help("剪贴板偏好设置")
         }
     }
 
-    private func clipboardRow(entry: ClipboardEntry, shortcutIndex: Int?) -> some View {
-        HStack(spacing: 12) {
-            leadingBadge(for: entry)
+    // MARK: - Second Row (Filter Pills + Source App Dropdown + Target App)
 
-            VStack(alignment: .leading, spacing: 3) {
-                Text(entry.previewTitle)
-                    .font(.subheadline.weight(.medium))
-                    .lineLimit(2)
-
-                HStack(spacing: 8) {
-                    Text(entry.kind.label)
-                    if let app = entry.sourceAppName {
-                        Text("· \(app)")
+    private var filterAndTargetRow: some View {
+        HStack(spacing: 8) {
+            GlassEffectContainer(spacing: 6) {
+                HStack(spacing: 6) {
+                    ForEach(FilterTab.allCases) { tab in
+                        let isSelected = (selectedFilter == tab)
+                        Button {
+                            selectedFilter = tab
+                        } label: {
+                            Text(tab.rawValue)
+                                .font(.system(size: 12.5, weight: isSelected ? .semibold : .medium))
+                                .padding(.horizontal, 12)
+                                .padding(.vertical, 5)
+                        }
+                        .buttonStyle(.plain)
+                        .foregroundStyle(isSelected ? .white : .primary)
+                        .background(
+                            Capsule()
+                                .fill(isSelected ? Color.accentColor : Color.primary.opacity(0.08))
+                        )
                     }
-                    Text("· \(entry.createdAt, style: .relative)")
                 }
-                .font(.caption2)
-                .foregroundStyle(.secondary)
             }
 
             Spacer()
 
-            if let shortcutIndex {
-                Text("⌘\(shortcutIndex)")
-                    .font(.caption2.monospaced())
-                    .foregroundStyle(.secondary)
+            Menu {
+                Button("全部来源") {
+                    selectedSourceApp = nil
+                }
+                Divider()
+                ForEach(service.distinctSourceApps, id: \.self) { appName in
+                    Button(appName) {
+                        selectedSourceApp = appName
+                    }
+                }
+            } label: {
+                HStack(spacing: 5) {
+                    Image(systemName: "square.3.layers.3d")
+                    Text(selectedSourceApp ?? "全部来源")
+                        .lineLimit(1)
+                    Image(systemName: "chevron.down")
+                        .font(.system(size: 10, weight: .semibold))
+                }
+                .font(.system(size: 12))
+                .foregroundStyle(.secondary)
             }
+            .menuStyle(.borderlessButton)
+            .fixedSize()
 
             HStack(spacing: 4) {
-                if entry.kind == .image, let path = entry.mediaPath {
-                    Button {
-                        if let img = NSImage(contentsOfFile: path) {
-                            PinnedImageManager.shared.pin(image: img)
+                Image(systemName: "arrow.turn.down.right")
+                    .font(.system(size: 10.5))
+                Text("目标: \(service.targetAppName)")
+                    .lineLimit(1)
+            }
+            .font(.system(size: 12))
+            .foregroundStyle(.secondary)
+            .frame(maxWidth: 150, alignment: .trailing)
+        }
+    }
+
+    // MARK: - Left Scrollable List Pane
+
+    private var leftListPane: some View {
+        Group {
+            if filteredItems.isEmpty {
+                ContentUnavailableView(
+                    "暂无剪贴板记录",
+                    systemImage: "clipboard",
+                    description: Text("已自动忽略密码与隐私剪贴板条目")
+                )
+            } else {
+                ScrollViewReader { proxy in
+                    ScrollView {
+                        LazyVStack(spacing: 4) {
+                            ForEach(Array(filteredItems.enumerated()), id: \.element.id) { index, entry in
+                                listRowView(entry: entry, shortcutIndex: index < 9 ? index + 1 : nil)
+                                    .id(entry.id)
+                            }
                         }
-                    } label: {
-                        Image(systemName: "pin.square")
+                        .padding(6)
                     }
-                    .buttonStyle(.plain)
-                    .help("将图片置顶贴在桌面")
+                    .onChange(of: selectedID) { _, newID in
+                        if let newID {
+                            withAnimation(.easeInOut(duration: 0.12)) {
+                                proxy.scrollTo(newID, anchor: .center)
+                            }
+                        }
+                    }
                 }
-
-                Button {
-                    service.togglePin(entry)
-                } label: {
-                    Image(systemName: entry.isPinned ? "pin.fill" : "pin")
-                        .foregroundStyle(entry.isPinned ? .yellow : .secondary)
-                }
-                .buttonStyle(.plain)
-                .help(entry.isPinned ? "取消收藏" : "固定收藏")
-
-                Button {
-                    onSelectPaste?(entry, true)
-                } label: {
-                    Image(systemName: "text.badge.checkmark")
-                }
-                .buttonStyle(.plain)
-                .help("纯文本无格式粘贴")
-
-                Button {
-                    service.delete(entry)
-                } label: {
-                    Image(systemName: "trash")
-                        .foregroundStyle(.secondary)
-                }
-                .buttonStyle(.plain)
-                .help("删除此条记录")
             }
         }
-        .padding(.horizontal, 12)
-        .padding(.vertical, 8)
+        .background(
+            RoundedRectangle(cornerRadius: 16, style: .continuous)
+                .fill(.primary.opacity(0.05))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 16, style: .continuous)
+                        .strokeBorder(.primary.opacity(0.08), lineWidth: 1)
+                )
+        )
+    }
+
+    private func listRowView(entry: ClipboardEntry, shortcutIndex: Int?) -> some View {
+        let isSelected = (selectedEntry?.id == entry.id)
+
+        return HStack(spacing: 11) {
+            rowAvatar(for: entry)
+
+            VStack(alignment: .leading, spacing: 4) {
+                Text(entry.previewTitle)
+                    .font(.system(size: 13.5, weight: .semibold))
+                    .lineLimit(1)
+
+                HStack(spacing: 5) {
+                    Text(entry.kind.label)
+                        .foregroundStyle(entry.kind == .link ? Color.blue : Color.secondary)
+                        .fontWeight(entry.kind == .link ? .semibold : .regular)
+
+                    if let icon = ClipboardService.appIcon(forBundleID: entry.sourceBundleID) {
+                        Image(nsImage: icon)
+                            .resizable()
+                            .frame(width: 12, height: 12)
+                    }
+
+                    if let app = entry.sourceAppName {
+                        Text(app)
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                    }
+
+                    if entry.hasRichFormat {
+                        Text("原格式")
+                            .font(.system(size: 10, weight: .medium))
+                            .padding(.horizontal, 5)
+                            .padding(.vertical, 1)
+                            .background(RoundedRectangle(cornerRadius: 4).fill(.primary.opacity(0.1)))
+                            .foregroundStyle(.secondary)
+                    }
+
+                    if entry.isPinned {
+                        Image(systemName: "star.fill")
+                            .font(.system(size: 9.5))
+                            .foregroundStyle(.yellow)
+                    }
+                }
+                .font(.system(size: 11.5))
+            }
+
+            Spacer(minLength: 4)
+
+            VStack(alignment: .trailing, spacing: 4) {
+                HStack(spacing: 6) {
+                    if let shortcutIndex {
+                        Text("⌘\(shortcutIndex)")
+                            .font(.system(size: 10.5, weight: .medium, design: .monospaced))
+                            .padding(.horizontal, 5)
+                            .padding(.vertical, 2)
+                            .background(RoundedRectangle(cornerRadius: 5).fill(.primary.opacity(0.1)))
+                            .foregroundStyle(.secondary)
+                    }
+                    Text(relativeChineseTime(entry.createdAt))
+                        .font(.system(size: 11))
+                        .foregroundStyle(.secondary)
+                }
+            }
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 9)
         .background(
             RoundedRectangle(cornerRadius: 12, style: .continuous)
-                .fill(selectedID == entry.id ? Color.accentColor.opacity(0.18) : Color.primary.opacity(0.05))
+                .fill(isSelected ? Color.accentColor.opacity(0.16) : Color.clear)
+                .overlay(
+                    RoundedRectangle(cornerRadius: 12, style: .continuous)
+                        .strokeBorder(isSelected ? Color.accentColor : Color.clear, lineWidth: 1.5)
+                )
         )
         .contentShape(Rectangle())
-        .onTapGesture {
+        .onTapGesture(count: 2) {
             selectedID = entry.id
-            if let onSelectPaste {
-                onSelectPaste(entry, false)
-            } else {
-                service.pasteToActiveApp(entry: entry, plainTextOnly: false)
-            }
+            triggerPaste(entry: entry, plainOnly: false)
+        }
+        .onTapGesture(count: 1) {
+            selectedID = entry.id
         }
     }
 
     @ViewBuilder
-    private func leadingBadge(for entry: ClipboardEntry) -> some View {
+    private func rowAvatar(for entry: ClipboardEntry) -> some View {
+        ZStack(alignment: .bottomTrailing) {
+            switch entry.kind {
+            case .image:
+                if let path = entry.mediaPath, let img = NSImage(contentsOfFile: path) {
+                    Image(nsImage: img)
+                        .resizable()
+                        .aspectRatio(contentMode: .fill)
+                        .frame(width: 36, height: 36)
+                        .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+                } else {
+                    fallbackAvatarIcon(entry.kind.icon)
+                }
+            case .color:
+                RoundedRectangle(cornerRadius: 8, style: .continuous)
+                    .fill(colorFromHex(entry.textContent ?? "#888888"))
+                    .frame(width: 36, height: 36)
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 8, style: .continuous)
+                            .strokeBorder(.white.opacity(0.35), lineWidth: 1)
+                    )
+            default:
+                if let appIcon = ClipboardService.appIcon(forBundleID: entry.sourceBundleID) {
+                    Image(nsImage: appIcon)
+                        .resizable()
+                        .frame(width: 34, height: 34)
+                } else {
+                    fallbackAvatarIcon(entry.kind.icon)
+                }
+            }
+
+            if entry.kind != .image && entry.kind != .color {
+                Circle()
+                    .fill(Color.accentColor)
+                    .frame(width: 15, height: 15)
+                    .overlay(
+                        Image(systemName: entry.kind.icon)
+                            .font(.system(size: 8.5, weight: .bold))
+                            .foregroundStyle(.white)
+                    )
+                    .offset(x: 3, y: 3)
+            }
+        }
+        .frame(width: 38, height: 38)
+    }
+
+    private func fallbackAvatarIcon(_ symbol: String) -> some View {
+        RoundedRectangle(cornerRadius: 8, style: .continuous)
+            .fill(.primary.opacity(0.08))
+            .frame(width: 36, height: 36)
+            .overlay(
+                Image(systemName: symbol)
+                    .font(.system(size: 16))
+                    .foregroundStyle(.tint)
+            )
+    }
+
+    // MARK: - Right Detail Preview Pane
+
+    private var rightDetailPane: some View {
+        Group {
+            if let entry = selectedEntry {
+                VStack(alignment: .leading, spacing: 14) {
+                    detailHeader(for: entry)
+
+                    detailContextBar(for: entry)
+
+                    detailBody(for: entry)
+                        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+
+                    Text(detailMetricsString(for: entry))
+                        .font(.system(size: 11.5))
+                        .foregroundStyle(.secondary)
+
+                    detailFooterActions(for: entry)
+                }
+                .padding(16)
+            } else {
+                ContentUnavailableView("选择左侧条目查看详情", systemImage: "sidebar.right")
+            }
+        }
+        .background(
+            RoundedRectangle(cornerRadius: 16, style: .continuous)
+                .fill(.primary.opacity(0.05))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 16, style: .continuous)
+                        .strokeBorder(.primary.opacity(0.08), lineWidth: 1)
+                )
+        )
+    }
+
+    private func detailHeader(for entry: ClipboardEntry) -> some View {
+        HStack(spacing: 8) {
+            HStack(spacing: 5) {
+                Image(systemName: entry.kind.icon)
+                    .font(.system(size: 11))
+                Text(entry.kind.label)
+                    .font(.system(size: 12, weight: .semibold))
+            }
+            .foregroundStyle(.blue)
+            .padding(.horizontal, 10)
+            .padding(.vertical, 5)
+            .background(Capsule().fill(.primary.opacity(0.08)))
+
+            if let app = entry.sourceAppName {
+                HStack(spacing: 5) {
+                    if let icon = ClipboardService.appIcon(forBundleID: entry.sourceBundleID) {
+                        Image(nsImage: icon)
+                            .resizable()
+                            .frame(width: 14, height: 14)
+                    }
+                    Text("来自 \(app)")
+                        .font(.system(size: 12, weight: .medium))
+                }
+                .padding(.horizontal, 10)
+                .padding(.vertical, 5)
+                .background(Capsule().fill(.primary.opacity(0.08)))
+            }
+
+            Spacer()
+
+            Text(relativeChineseTime(entry.createdAt))
+                .font(.system(size: 12))
+                .foregroundStyle(.secondary)
+
+            Button {
+                service.togglePin(entry)
+            } label: {
+                Image(systemName: entry.isPinned ? "star.fill" : "star")
+                    .font(.system(size: 15))
+                    .foregroundStyle(entry.isPinned ? .yellow : .secondary)
+            }
+            .buttonStyle(.plain)
+            .help("收藏 / 置顶 (⌘P)")
+        }
+    }
+
+    @ViewBuilder
+    private func detailContextBar(for entry: ClipboardEntry) -> some View {
+        switch entry.kind {
+        case .link:
+            if let text = entry.textContent?.trimmingCharacters(in: .whitespacesAndNewlines),
+               let url = URL(string: text) {
+                HStack(spacing: 10) {
+                    Image(systemName: "safari")
+                        .font(.title3)
+                        .foregroundStyle(.blue)
+                    Text(url.host ?? text)
+                        .font(.system(size: 14, weight: .semibold))
+                        .lineLimit(1)
+                    Spacer()
+                    Button("在浏览器打开") {
+                        NSWorkspace.shared.open(url)
+                    }
+                    .buttonStyle(.glass)
+                    .controlSize(.small)
+                }
+                .padding(.horizontal, 14)
+                .padding(.vertical, 10)
+                .background(
+                    RoundedRectangle(cornerRadius: 12, style: .continuous)
+                        .fill(.primary.opacity(0.07))
+                )
+            }
+        case .image:
+            if let path = entry.mediaPath, let img = NSImage(contentsOfFile: path) {
+                HStack(spacing: 8) {
+                    Button {
+                        PinnedImageManager.shared.pin(image: img)
+                        onClose?()
+                    } label: {
+                        Label("置顶贴图", systemImage: "pin")
+                    }
+                    Button {
+                        ImageViewerCoordinator.shared.openImage(at: URL(fileURLWithPath: path))
+                        onClose?()
+                    } label: {
+                        Label("看图器打开", systemImage: "photo")
+                    }
+                    Button {
+                        if let cg = img.cgImage(forProposedRect: nil, context: nil, hints: nil) {
+                            Task { @MainActor in
+                                if let res = try? await VisionOCRService.recognizeTextAndCodes(from: cg),
+                                   !res.fullText.isEmpty {
+                                    NSPasteboard.general.clearContents()
+                                    NSPasteboard.general.setString(res.fullText, forType: .string)
+                                }
+                            }
+                        }
+                    } label: {
+                        Label("离线 OCR", systemImage: "text.viewfinder")
+                    }
+                    Spacer()
+                }
+                .buttonStyle(.glass)
+                .controlSize(.small)
+            }
+        case .file:
+            if let firstPath = entry.textContent?.split(separator: "\n").first {
+                let fileURL = URL(fileURLWithPath: String(firstPath))
+                HStack(spacing: 10) {
+                    Image(systemName: "doc.fill")
+                        .foregroundStyle(.blue)
+                    Text(fileURL.lastPathComponent)
+                        .font(.system(size: 13, weight: .semibold))
+                        .lineLimit(1)
+                    Spacer()
+                    Button("在访达中显示") {
+                        NSWorkspace.shared.activateFileViewerSelecting([fileURL])
+                    }
+                    .buttonStyle(.glass)
+                    .controlSize(.small)
+                }
+                .padding(.horizontal, 12)
+                .padding(.vertical, 8)
+                .background(
+                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                        .fill(.primary.opacity(0.07))
+                )
+            }
+        default:
+            EmptyView()
+        }
+    }
+
+    @ViewBuilder
+    private func detailBody(for entry: ClipboardEntry) -> some View {
         switch entry.kind {
         case .image:
             if let path = entry.mediaPath, let img = NSImage(contentsOfFile: path) {
                 Image(nsImage: img)
                     .resizable()
-                    .aspectRatio(contentMode: .fill)
-                    .frame(width: 40, height: 40)
-                    .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
-            } else {
-                iconBox(entry.kind.icon)
+                    .aspectRatio(contentMode: .fit)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
             }
         case .color:
-            RoundedRectangle(cornerRadius: 8, style: .continuous)
-                .fill(colorFromHex(entry.textContent ?? "#888888"))
-                .frame(width: 36, height: 36)
-                .overlay(
-                    RoundedRectangle(cornerRadius: 8, style: .continuous)
-                        .strokeBorder(.white.opacity(0.35), lineWidth: 1)
-                )
+            let hex = entry.textContent?.trimmingCharacters(in: .whitespacesAndNewlines) ?? "#888888"
+            VStack(alignment: .leading, spacing: 12) {
+                RoundedRectangle(cornerRadius: 14, style: .continuous)
+                    .fill(colorFromHex(hex))
+                    .frame(height: 120)
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 14, style: .continuous)
+                            .strokeBorder(.white.opacity(0.28), lineWidth: 1)
+                    )
+                Text(hex.uppercased())
+                    .font(.system(size: 20, weight: .bold, design: .monospaced))
+                    .textSelection(.enabled)
+            }
         default:
-            iconBox(entry.kind.icon)
+            ScrollView {
+                Text(entry.textContent ?? entry.previewTitle)
+                    .font(entry.kind == .link ? .system(size: 14, design: .monospaced) : .system(size: 13.5))
+                    .textSelection(.enabled)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.vertical, 4)
+            }
         }
     }
 
-    private func iconBox(_ symbol: String) -> some View {
-        Image(systemName: symbol)
-            .font(.title3)
-            .foregroundStyle(.tint)
-            .frame(width: 36, height: 36)
-    }
-
-    private var footerBar: some View {
-        HStack {
-            Toggle(
-                service.isTemporarilyPaused ? "已暂停记录" : "实时记录中（自动过滤密码）",
-                isOn: Binding(
-                    get: { !service.isTemporarilyPaused },
-                    set: { service.isTemporarilyPaused = !$0 }
+    private func detailFooterActions(for entry: ClipboardEntry) -> some View {
+        HStack(spacing: 8) {
+            Button {
+                triggerPaste(entry: entry, plainOnly: false)
+            } label: {
+                Label(
+                    entry.hasRichFormat
+                        ? "粘贴原格式到 \(service.targetAppName)"
+                        : "粘贴到 \(service.targetAppName)",
+                    systemImage: "doc.on.clipboard.fill"
                 )
-            )
-            .font(.caption)
-            .toggleStyle(.switch)
-            .controlSize(.mini)
+                .lineLimit(1)
+            }
+            .buttonStyle(.glassProminent)
+
+            Button("纯文本粘贴") {
+                triggerPaste(entry: entry, plainOnly: true)
+            }
+            .buttonStyle(.glass)
+
+            Button("仅复制") {
+                if let onCopyOnly {
+                    onCopyOnly(entry)
+                } else {
+                    service.copyOnly(entry: entry)
+                }
+            }
+            .buttonStyle(.glass)
 
             Spacer()
 
-            Text("共 \(service.items.count) 条")
-                .font(.caption2)
-                .foregroundStyle(.secondary)
-
-            Button("清空未收藏") {
-                service.clearUnpinned()
+            Button {
+                service.togglePin(entry)
+            } label: {
+                Label(entry.isPinned ? "已收藏" : "收藏", systemImage: entry.isPinned ? "star.fill" : "star")
             }
             .buttonStyle(.glass)
-            .controlSize(.small)
+
+            Button {
+                service.delete(entry)
+            } label: {
+                Image(systemName: "trash")
+            }
+            .buttonStyle(.glass)
+            .help("删除 (⌘⌫)")
         }
-        .padding(.horizontal, 14)
-        .padding(.bottom, 10)
+    }
+
+    // MARK: - Bottom Keyboard Legend Bar
+
+    private var bottomKeyboardLegendBar: some View {
+        HStack(spacing: 14) {
+            keyHint("↑↓", "选择")
+            keyHint("↩", "原格式粘贴")
+            keyHint("⌥↩", "纯文本粘贴")
+            keyHint("⌘1-9", "快贴")
+            keyHint("⌘P", "收藏")
+            keyHint("⌘⌫", "删除")
+            keyHint("Tab", "切标签")
+            Spacer()
+            keyHint("Esc", "关闭")
+        }
+    }
+
+    private func keyHint(_ keys: String, _ label: String) -> some View {
+        HStack(spacing: 4) {
+            Text(keys)
+                .font(.system(size: 10.5, weight: .semibold, design: .monospaced))
+                .padding(.horizontal, 5)
+                .padding(.vertical, 2)
+                .background(RoundedRectangle(cornerRadius: 4).fill(.primary.opacity(0.1)))
+            Text(label)
+                .font(.system(size: 11))
+                .foregroundStyle(.secondary)
+        }
+    }
+
+    // MARK: - Hidden Shortcut Bridges (⌘1-9, ⌘P, ⌘⌫)
+
+    private var keyboardShortcutBridges: some View {
+        Group {
+            Button("") {
+                if let entry = selectedEntry { service.togglePin(entry) }
+            }
+            .keyboardShortcut("p", modifiers: .command)
+
+            Button("") {
+                if let entry = selectedEntry { service.delete(entry) }
+            }
+            .keyboardShortcut(.delete, modifiers: .command)
+
+            ForEach(1...9, id: \.self) { num in
+                Button("") {
+                    if filteredItems.indices.contains(num - 1) {
+                        triggerPaste(entry: filteredItems[num - 1], plainOnly: false)
+                    }
+                }
+                .keyboardShortcut(KeyEquivalent(Character("\(num)")), modifiers: .command)
+            }
+        }
+        .frame(width: 0, height: 0)
+        .opacity(0)
+    }
+
+    // MARK: - Helpers
+
+    private func moveSelection(delta: Int) {
+        guard !filteredItems.isEmpty else { return }
+        if let cur = selectedID, let idx = filteredItems.firstIndex(where: { $0.id == cur }) {
+            let next = min(max(idx + delta, 0), filteredItems.count - 1)
+            selectedID = filteredItems[next].id
+        } else {
+            selectedID = filteredItems.first?.id
+        }
+    }
+
+    private func cycleFilterTab() {
+        let all = FilterTab.allCases
+        if let idx = all.firstIndex(of: selectedFilter) {
+            selectedFilter = all[(idx + 1) % all.count]
+        }
+    }
+
+    private func triggerPaste(entry: ClipboardEntry, plainOnly: Bool) {
+        if let onSelectPaste {
+            onSelectPaste(entry, plainOnly)
+        } else {
+            service.pasteToActiveApp(entry: entry, plainTextOnly: plainOnly)
+        }
+    }
+
+    private func detailMetricsString(for entry: ClipboardEntry) -> String {
+        switch entry.kind {
+        case .image:
+            if let path = entry.mediaPath,
+               let attrs = try? FileManager.default.attributesOfItem(atPath: path),
+               let size = attrs[.size] as? Int64 {
+                return "\(entry.previewTitle) · \(ByteCountFormatter.string(fromByteCount: size, countStyle: .file))"
+            }
+            return entry.previewTitle
+        case .file:
+            let count = entry.textContent?.split(separator: "\n").count ?? 1
+            return "共 \(count) 个本地文件路径"
+        default:
+            let count = (entry.textContent ?? entry.previewTitle).count
+            return "\(count) 字符"
+        }
+    }
+
+    private func relativeChineseTime(_ date: Date) -> String {
+        let diff = Int(Date().timeIntervalSince(date))
+        if diff < 60 { return "刚刚" }
+        if diff < 3600 { return "\(diff / 60) 分钟前" }
+        if diff < 86400 { return "\(diff / 3600) 小时前" }
+        return "\(diff / 86400) 天前"
     }
 
     private func colorFromHex(_ hex: String) -> Color {

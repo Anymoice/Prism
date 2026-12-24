@@ -77,36 +77,48 @@ public struct PrismWorkspaceView: View {
         ScrollView {
             VStack(alignment: .leading, spacing: 20) {
                 VStack(alignment: .leading, spacing: 12) {
-                    Text("截图与置顶贴图套件 (ScreenCaptureKit + Vision OCR)")
+                    Text("1Capture 风格一体化截图、长截图与贴图套件")
                         .font(.headline)
+
+                    HStack(spacing: 18) {
+                        Picker("快捷双击唤起", selection: $settings.doubleTapModifier) {
+                            ForEach(PrismSettings.DoubleTapModifier.allCases) { mode in
+                                Text(mode.title).tag(mode)
+                            }
+                        }
+                        .frame(width: 240)
+
+                        Toggle("截图默认附加 1px 精致描边", isOn: $settings.screenshotOnePixelBorder)
+                    }
+                    .font(.subheadline)
 
                     GlassEffectContainer(spacing: 10) {
                         HStack(spacing: 10) {
                             Button {
                                 ScreenshotCoordinator.shared.startCapture(mode: .interactiveArea)
                             } label: {
-                                Label("区域截图 + 取色放大镜 (⌥A)", systemImage: "crop")
+                                Label("全能框选 (标注/长截图/录屏/抠图)", systemImage: "crop")
                             }
                             .buttonStyle(.glassProminent)
 
                             Button {
-                                ScreenshotCoordinator.shared.startCapture(mode: .interactiveWindow)
+                                ScreenshotCoordinator.shared.startCapture(mode: .interactiveOCR)
                             } label: {
-                                Label("窗口吸附截图 (⌥W)", systemImage: "macwindow")
+                                Label("框选离线 OCR (⌥O)", systemImage: "text.viewfinder")
                             }
                             .buttonStyle(.glass)
 
                             Button {
-                                ScreenshotCoordinator.shared.startCapture(mode: .interactiveOCR)
+                                PinnedImageManager.shared.pinCurrentClipboardImage()
                             } label: {
-                                Label("框选离线 OCR 识字 (⌥O)", systemImage: "text.viewfinder")
+                                Label("剪贴板图片贴图", systemImage: "pin.fill")
                             }
                             .buttonStyle(.glass)
 
                             Button {
                                 ScreenshotCoordinator.shared.startCapture(mode: .fullScreen, delaySeconds: 3)
                             } label: {
-                                Label("延时 3 秒全屏截图", systemImage: "timer")
+                                Label("延时 3 秒全屏", systemImage: "timer")
                             }
                             .buttonStyle(.glass)
                         }
@@ -116,29 +128,42 @@ public struct PrismWorkspaceView: View {
                 .prismGlassCard(cornerRadius: 18)
 
                 VStack(alignment: .leading, spacing: 12) {
-                    Text("高清免驱动内录与动图引擎")
+                    Text("1Capture 风格高清录屏、实时屏幕画板与剪辑引擎")
                         .font(.headline)
 
-                    HStack(spacing: 20) {
+                    HStack(spacing: 18) {
                         Picker("导出格式", selection: Bindable(recorder).selectedFormat) {
                             ForEach(ScreenRecorderEngine.OutputFormat.allCases, id: \.rawValue) { fmt in
                                 Text(fmt.rawValue).tag(fmt)
                             }
                         }
-                        .frame(width: 240)
+                        .frame(width: 210)
 
                         Picker("录制帧率", selection: $settings.recorderFPS) {
                             Text("30 FPS").tag(30)
                             Text("60 FPS").tag(60)
                             Text("120 FPS (ProMotion)").tag(120)
                         }
-                        .frame(width: 220)
+                        .frame(width: 200)
+
+                        Picker("录制前倒计时", selection: $settings.recorderCountdownSeconds) {
+                            Text("无倒计时").tag(0)
+                            Text("3 秒倒计时").tag(3)
+                            Text("5 秒倒计时").tag(5)
+                        }
+                        .frame(width: 190)
                     }
 
-                    HStack(spacing: 18) {
-                        Toggle("录制系统全局内录音频（零虚拟声卡）", isOn: $settings.recordSystemAudio)
-                        Toggle("同步录制麦克风配音", isOn: $settings.recordMicrophone)
-                        Toggle("显示快捷键按键回显胶囊", isOn: $settings.showKeystrokeHUDDuringRecording)
+                    VStack(alignment: .leading, spacing: 8) {
+                        HStack(spacing: 18) {
+                            Toggle("免驱动系统全局内录音频", isOn: $settings.recordSystemAudio)
+                            Toggle("同步录制麦克风配音", isOn: $settings.recordMicrophone)
+                            Toggle("快捷键按键回显胶囊", isOn: $settings.showKeystrokeHUDDuringRecording)
+                        }
+                        HStack(spacing: 18) {
+                            Toggle("鼠标点击扩散波纹高亮", isOn: $settings.showMouseClickEffects)
+                            Toggle("光标跟随聚焦光环 (Cursor Halo)", isOn: $settings.showCursorHaloDuringRecording)
+                        }
                     }
                     .font(.subheadline)
 
@@ -155,7 +180,12 @@ public struct PrismWorkspaceView: View {
                             .buttonStyle(.glassProminent)
                             .tint(recorder.isRecording ? .red : .accentColor)
 
-                            Button("打开截图与录屏保存目录") {
+                            Button("框选区域录屏 / 录 GIF") {
+                                ScreenshotCoordinator.shared.startCapture(mode: .interactiveArea)
+                            }
+                            .buttonStyle(.glass)
+
+                            Button("打开保存目录") {
                                 try? FileManager.default.createDirectory(at: settings.saveDirectoryURL, withIntermediateDirectories: true)
                                 NSWorkspace.shared.open(settings.saveDirectoryURL)
                             }

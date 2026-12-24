@@ -1,9 +1,12 @@
 import AppKit
 import CoreImage
-import CoreImage.CIFilterBuiltins
 import SwiftUI
 
-/// Non-destructive vector & privacy-mosaic screenshot annotation editor with Beautify backdrop mode.
+/// Full 1Capture-Parity Screenshot Annotation & Beautify Studio Editor.
+/// Supports: Remark (Arrow + Callout Note), Arrow, Rectangle, Ellipse, Freehand Pen,
+/// Highlighter, Step Counter, Text, Pixel Mosaic, Colorful Blur, Gaussian Blur,
+/// Spotlight, Zoom In Loupe, Smart Erase, Vision Remove Background, Watermark,
+/// Beautify Gradient/Padding/Shadow/1px Border, and Copy-and-Retain.
 @MainActor
 public final class AnnotationEditorCoordinator {
     public static let shared = AnnotationEditorCoordinator()
@@ -16,10 +19,10 @@ public final class AnnotationEditorCoordinator {
         let view = AnnotationEditorView(baseCGImage: cgImage)
         let hosting = NSHostingController(rootView: view)
         let window = NSWindow(contentViewController: hosting)
-        window.title = "Prism 截图编辑与美化"
+        window.title = "Prism 标注与美化工作台"
         window.styleMask = [.titled, .closable, .resizable, .miniaturizable, .fullSizeContentView]
         window.titlebarAppearsTransparent = true
-        window.setContentSize(NSSize(width: 960, height: 680))
+        window.setContentSize(NSSize(width: 1120, height: 740))
         window.center()
         openWindows.append(window)
         DockPolicyCoordinator.shared.registerRegularWindow(window)
@@ -28,25 +31,39 @@ public final class AnnotationEditorCoordinator {
 
 public struct AnnotationItem: Identifiable, Sendable {
     public enum Tool: String, CaseIterable, Identifiable, Sendable {
+        case remark = "批注气泡"
         case arrow = "箭头"
         case rectangle = "矩形"
         case ellipse = "椭圆"
+        case pen = "画笔"
         case highlighter = "荧光笔"
         case stepBadge = "序号"
         case text = "文字"
         case mosaic = "马赛克"
+        case colorfulBlur = "炫彩模糊"
+        case gaussianBlur = "高斯模糊"
+        case spotlight = "聚光灯"
+        case zoomLoupe = "局部放大"
+        case smartErase = "智能消除"
 
         public var id: String { rawValue }
 
         public var icon: String {
             switch self {
+            case .remark: return "text.bubble.fill"
             case .arrow: return "arrow.up.right"
             case .rectangle: return "rectangle"
             case .ellipse: return "circle"
+            case .pen: return "pencil.tip"
             case .highlighter: return "highlighter"
             case .stepBadge: return "1.circle.fill"
             case .text: return "textformat"
             case .mosaic: return "checkerboard.rectangle"
+            case .colorfulBlur: return "aqi.medium"
+            case .gaussianBlur: return "drop.halffull"
+            case .spotlight: return "flashlight.on.fill"
+            case .zoomLoupe: return "plus.magnifyingglass"
+            case .smartErase: return "eraser.fill"
             }
         }
     }
@@ -55,148 +72,306 @@ public struct AnnotationItem: Identifiable, Sendable {
     public var tool: Tool
     public var start: CGPoint
     public var end: CGPoint
+    public var points: [CGPoint]
     public var color: Color
     public var lineWidth: CGFloat
     public var stepNumber: Int
     public var textValue: String
 }
 
-public struct AnnotationEditorView: View {
-    public let baseCGImage: CGImage
+public enum BackdropPreset: String, CaseIterable, Identifiable, Sendable {
+    case none = "无背景"
+    case tahoeGlass = "Tahoe 极光"
+    case sunset = "落日余晖"
+    case ocean = "深海蓝"
+    case forest = "森林翠"
+    case graphite = "暗夜石墨"
+    case pureWhite = "极简纯白"
 
-    @State private var selectedTool: AnnotationItem.Tool = .arrow
+    public var id: String { rawValue }
+
+    public var colors: [Color] {
+        switch self {
+        case .none: return [.clear]
+        case .tahoeGlass: return [Color(red: 0.14, green: 0.65, blue: 0.96), Color(red: 0.42, green: 0.35, blue: 0.94), Color(red: 0.85, green: 0.34, blue: 0.72)]
+        case .sunset: return [Color(red: 0.98, green: 0.44, blue: 0.32), Color(red: 0.96, green: 0.68, blue: 0.28)]
+        case .ocean: return [Color(red: 0.05, green: 0.24, blue: 0.48), Color(red: 0.08, green: 0.56, blue: 0.72)]
+        case .forest: return [Color(red: 0.08, green: 0.48, blue: 0.38), Color(red: 0.26, green: 0.76, blue: 0.54)]
+        case .graphite: return [Color(red: 0.16, green: 0.17, blue: 0.20), Color(red: 0.08, green: 0.09, blue: 0.11)]
+        case .pureWhite: return [Color(white: 0.96), Color(white: 0.92)]
+        }
+    }
+}
+
+public struct AnnotationEditorView: View {
+    @State private var currentBaseCGImage: CGImage
+    private let originalCGImage: CGImage
+
+    @State private var selectedTool: AnnotationItem.Tool = .remark
     @State private var strokeColor: Color = .red
     @State private var strokeWidth: CGFloat = 4
     @State private var items: [AnnotationItem] = []
     @State private var redoStack: [AnnotationItem] = []
     @State private var activeDraft: AnnotationItem?
     @State private var nextStepNumber: Int = 1
-    @State private var pendingText: String = "标注说明"
-    @State private var beautifyBackdrop: Bool = false
-    @State private var backdropPadding: CGFloat = 36
+    @State private var pendingText: String = "这里需要修改"
+
+    // Beautify Styling & Watermark
+    @State private var showStyleInspector: Bool = false
+    @State private var backdropPreset: BackdropPreset = .none
+    @State private var backdropPadding: CGFloat = 42
+    @State private var cornerRadius: CGFloat = 14
+    @State private var enableShadow: Bool = true
+    @State private var enableOnePixelBorder: Bool = PrismSettings.shared.screenshotOnePixelBorder
+    @State private var enableWatermark: Bool = false
+    @State private var watermarkText: String = PrismSettings.shared.defaultWatermarkText
+    @State private var watermarkOpacity: Double = 0.45
+
+    @State private var isProcessingVision: Bool = false
     @State private var statusBanner: String?
+
+    public init(baseCGImage: CGImage) {
+        self.originalCGImage = baseCGImage
+        _currentBaseCGImage = State(initialValue: baseCGImage)
+    }
 
     public var body: some View {
         ZStack(alignment: .top) {
-            GeometryReader { geo in
-                ZStack {
-                    Color(nsColor: .underPageBackgroundColor)
-                        .ignoresSafeArea()
+            HStack(spacing: 0) {
+                GeometryReader { geo in
+                    ZStack {
+                        Color(nsColor: .underPageBackgroundColor)
+                            .ignoresSafeArea()
 
-                    annotatedCanvas
-                        .frame(
-                            maxWidth: max(geo.size.width - 48, 200),
-                            maxHeight: max(geo.size.height - 110, 200)
-                        )
-                        .position(x: geo.size.width / 2, y: geo.size.height / 2 + 24)
+                        annotatedCanvas
+                            .frame(
+                                maxWidth: max(geo.size.width - 48, 220),
+                                maxHeight: max(geo.size.height - 120, 220)
+                            )
+                            .position(x: geo.size.width / 2, y: geo.size.height / 2 + 28)
+                    }
+                }
+
+                if showStyleInspector {
+                    styleInspectorPanel
+                        .frame(width: 268)
+                        .padding(.top, 64)
+                        .padding(.trailing, 14)
+                        .padding(.bottom, 14)
                 }
             }
 
             floatingGlassToolbar
-                .padding(.top, 12)
+                .padding(.top, 10)
+                .padding(.horizontal, 14)
         }
     }
+
+    // MARK: - Top Floating Liquid Glass Toolbar
 
     private var floatingGlassToolbar: some View {
-        GlassEffectContainer(spacing: 8) {
-            HStack(spacing: 8) {
-                ForEach(AnnotationItem.Tool.allCases) { tool in
+        VStack(spacing: 6) {
+            GlassEffectContainer(spacing: 6) {
+                HStack(spacing: 6) {
+                    ForEach(AnnotationItem.Tool.allCases) { tool in
+                        Button {
+                            selectedTool = tool
+                        } label: {
+                            Image(systemName: tool.icon)
+                                .frame(width: 22, height: 22)
+                        }
+                        .buttonStyle(.glass)
+                        .tint(selectedTool == tool ? .accentColor : nil)
+                        .help(tool.rawValue)
+                    }
+
+                    ColorPicker("", selection: $strokeColor)
+                        .labelsHidden()
+                        .frame(width: 26)
+
                     Button {
-                        selectedTool = tool
+                        if let last = items.popLast() { redoStack.append(last) }
                     } label: {
-                        Label(tool.rawValue, systemImage: tool.icon)
-                            .labelStyle(.iconOnly)
+                        Image(systemName: "arrow.uturn.backward")
                     }
                     .buttonStyle(.glass)
-                    .tint(selectedTool == tool ? .accentColor : nil)
-                    .help(tool.rawValue)
-                }
+                    .disabled(items.isEmpty)
+                    .help("撤销")
 
-                ColorPicker("", selection: $strokeColor)
-                    .labelsHidden()
-                    .frame(width: 28)
-
-                if selectedTool == .text {
-                    TextField("文字内容", text: $pendingText)
-                        .textFieldStyle(.roundedBorder)
-                        .frame(width: 120)
-                }
-
-                Toggle(isOn: $beautifyBackdrop) {
-                    Label("渐变美化", systemImage: "sparkles.rectangle.stack")
-                }
-                .toggleStyle(.button)
-                .buttonStyle(.glass)
-
-                Button {
-                    if let last = items.popLast() {
-                        redoStack.append(last)
+                    Button {
+                        if let restored = redoStack.popLast() { items.append(restored) }
+                    } label: {
+                        Image(systemName: "arrow.uturn.forward")
                     }
-                } label: {
-                    Image(systemName: "arrow.uturn.backward")
-                }
-                .buttonStyle(.glass)
-                .disabled(items.isEmpty)
-
-                Button {
-                    if let restored = redoStack.popLast() {
-                        items.append(restored)
-                    }
-                } label: {
-                    Image(systemName: "arrow.uturn.forward")
-                }
-                .buttonStyle(.glass)
-                .disabled(redoStack.isEmpty)
-
-                Button("贴图") {
-                    if let rendered = renderFinalNSImage() {
-                        PinnedImageManager.shared.pin(image: rendered)
-                        statusBanner = "已置顶贴图"
-                    }
-                }
-                .buttonStyle(.glass)
-
-                Button("复制") {
-                    if let rendered = renderFinalNSImage() {
-                        NSPasteboard.general.clearContents()
-                        NSPasteboard.general.writeObjects([rendered])
-                        statusBanner = "已复制到剪贴板"
-                    }
-                }
-                .buttonStyle(.glass)
-
-                Button("保存 PNG") {
-                    saveRenderedPNG()
-                }
-                .buttonStyle(.glassProminent)
-
-                if let statusBanner {
-                    Text(statusBanner)
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                        .padding(.horizontal, 6)
+                    .buttonStyle(.glass)
+                    .disabled(redoStack.isEmpty)
+                    .help("重做")
                 }
             }
-            .padding(.horizontal, 14)
-            .padding(.vertical, 8)
+
+            GlassEffectContainer(spacing: 8) {
+                HStack(spacing: 8) {
+                    if selectedTool == .text || selectedTool == .remark {
+                        HStack(spacing: 6) {
+                            Text(selectedTool == .remark ? "批注内容:" : "文字:")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                            TextField("输入标注文字...", text: $pendingText)
+                                .textFieldStyle(.roundedBorder)
+                                .frame(width: 150)
+                        }
+                    }
+
+                    Button {
+                        runRemoveBackground()
+                    } label: {
+                        Label(isProcessingVision ? "抠图中..." : "一键去背景", systemImage: "person.and.background.dotted")
+                    }
+                    .buttonStyle(.glass)
+                    .disabled(isProcessingVision)
+
+                    Button {
+                        withAnimation(.spring(duration: 0.22)) {
+                            showStyleInspector.toggle()
+                        }
+                    } label: {
+                        Label("美化与水印", systemImage: "sparkles.rectangle.stack")
+                    }
+                    .buttonStyle(.glass)
+                    .tint(showStyleInspector ? .accentColor : nil)
+
+                    Button("贴图") {
+                        if let img = renderFinalNSImage() {
+                            PinnedImageManager.shared.pin(image: img)
+                            statusBanner = "已置顶贴图"
+                        }
+                    }
+                    .buttonStyle(.glass)
+
+                    Button("复制并保留") {
+                        if let img = renderFinalNSImage() {
+                            NSPasteboard.general.clearContents()
+                            NSPasteboard.general.writeObjects([img])
+                            statusBanner = "已复制（保留当前编辑状态）"
+                        }
+                    }
+                    .buttonStyle(.glass)
+
+                    Button("保存 PNG") {
+                        saveRenderedPNG()
+                    }
+                    .buttonStyle(.glassProminent)
+
+                    if let statusBanner {
+                        Text(statusBanner)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                    }
+                }
+                .controlSize(.small)
+            }
         }
     }
 
+    // MARK: - Right Beautify & Watermark Styling Inspector
+
+    private var styleInspectorPanel: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 14) {
+                Text("美化衬底与边框")
+                    .font(.subheadline.bold())
+
+                LazyVGrid(columns: [GridItem(.adaptive(minimum: 70))], spacing: 8) {
+                    ForEach(BackdropPreset.allCases) { preset in
+                        Button {
+                            backdropPreset = preset
+                        } label: {
+                            VStack(spacing: 4) {
+                                RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                    .fill(
+                                        preset == .none
+                                            ? AnyShapeStyle(Color.secondary.opacity(0.18))
+                                            : AnyShapeStyle(LinearGradient(colors: preset.colors, startPoint: .topLeading, endPoint: .bottomTrailing))
+                                    )
+                                    .frame(height: 28)
+                                    .overlay(
+                                        RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                            .strokeBorder(backdropPreset == preset ? Color.accentColor : Color.clear, lineWidth: 2)
+                                    )
+                                Text(preset.rawValue)
+                                    .font(.caption2)
+                                    .lineLimit(1)
+                            }
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+
+                if backdropPreset != .none {
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text("内边距: \(Int(backdropPadding)) px").font(.caption)
+                        Slider(value: $backdropPadding, in: 16...96)
+                    }
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text("圆角: \(Int(cornerRadius)) px").font(.caption)
+                        Slider(value: $cornerRadius, in: 0...32)
+                    }
+                    Toggle("投影深度", isOn: $enableShadow).font(.caption)
+                }
+
+                Toggle("1px 精致边框", isOn: $enableOnePixelBorder).font(.caption)
+
+                Divider()
+
+                Text("线宽与水印")
+                    .font(.subheadline.bold())
+
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("画笔/箭头线宽: \(Int(strokeWidth)) px").font(.caption)
+                    Slider(value: $strokeWidth, in: 2...14)
+                }
+
+                Toggle("添加文字水印", isOn: $enableWatermark).font(.caption)
+                if enableWatermark {
+                    TextField("水印文字", text: $watermarkText)
+                        .textFieldStyle(.roundedBorder)
+                        .font(.caption)
+                    Slider(value: $watermarkOpacity, in: 0.1...0.9)
+                }
+
+                Divider()
+
+                Button("重置底图（撤销抠图）") {
+                    currentBaseCGImage = originalCGImage
+                    statusBanner = "已还原原始截图底图"
+                }
+                .buttonStyle(.glass)
+                .controlSize(.small)
+            }
+            .padding(14)
+        }
+        .prismGlassCard(cornerRadius: 18)
+    }
+
+    // MARK: - Interactive Canvas
+
     private var annotatedCanvas: some View {
-        let processedBase = applyMosaicsIfNeeded()
+        let processedBase = applyPixelEffectsIfNeeded()
         let nsImage = NSImage(
             cgImage: processedBase,
             size: NSSize(width: processedBase.width, height: processedBase.height)
         )
+        let hasBackdrop = backdropPreset != .none
 
         return ZStack {
-            if beautifyBackdrop {
+            if hasBackdrop {
                 LinearGradient(
-                    colors: [Color.cyan.opacity(0.75), Color.indigo.opacity(0.85), Color.purple.opacity(0.75)],
+                    colors: backdropPreset.colors,
                     startPoint: .topLeading,
                     endPoint: .bottomTrailing
                 )
-                .clipShape(RoundedRectangle(cornerRadius: 22, style: .continuous))
+                .clipShape(RoundedRectangle(cornerRadius: cornerRadius + 8, style: .continuous))
             }
 
             GeometryReader { proxy in
@@ -204,12 +379,42 @@ public struct AnnotationEditorView: View {
                     Image(nsImage: nsImage)
                         .resizable()
                         .aspectRatio(contentMode: .fit)
-                        .clipShape(RoundedRectangle(cornerRadius: beautifyBackdrop ? 14 : 0, style: .continuous))
-                        .shadow(color: .black.opacity(beautifyBackdrop ? 0.32 : 0), radius: 18, y: 10)
+                        .clipShape(RoundedRectangle(cornerRadius: hasBackdrop ? cornerRadius : 0, style: .continuous))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: hasBackdrop ? cornerRadius : 0, style: .continuous)
+                                .strokeBorder(.primary.opacity(enableOnePixelBorder ? 0.28 : 0), lineWidth: 1)
+                        )
+                        .shadow(color: .black.opacity(hasBackdrop && enableShadow ? 0.34 : 0), radius: 20, y: 12)
 
+                    // Spotlight dimming mask if any spotlight annotations exist
+                    let spotlights = (items + (activeDraft.map { [$0] } ?? [])).filter { $0.tool == .spotlight }
+                    if !spotlights.isEmpty {
+                        Canvas { ctx, size in
+                            var full = Path(CGRect(origin: .zero, size: size))
+                            for spot in spotlights {
+                                let rect = rectFromNormalized(spot.start, spot.end, in: size)
+                                full.addRoundedRect(in: rect, cornerSize: CGSize(width: 8, height: 8))
+                            }
+                            ctx.fill(full, with: .color(.black.opacity(0.55)), style: FillStyle(eoFill: true))
+                        }
+                        .allowsHitTesting(false)
+                    }
+
+                    // Vector annotations + Zoom Loupes + Watermark
                     Canvas { context, size in
-                        for item in items + (activeDraft.map { [$0] } ?? []) {
-                            draw(item: item, in: &context, canvasSize: size)
+                        let allItems = items + (activeDraft.map { [$0] } ?? [])
+                        for item in allItems {
+                            draw(item: item, in: &context, canvasSize: size, sourceImage: processedBase)
+                        }
+
+                        if enableWatermark && !watermarkText.isEmpty {
+                            context.draw(
+                                Text(watermarkText)
+                                    .font(.system(size: 15, weight: .semibold, design: .rounded))
+                                    .foregroundStyle(.white.opacity(watermarkOpacity)),
+                                at: CGPoint(x: size.width - 14, y: size.height - 14),
+                                anchor: .bottomTrailing
+                            )
                         }
                     }
                     .contentShape(Rectangle())
@@ -223,6 +428,7 @@ public struct AnnotationEditorView: View {
                                         tool: selectedTool,
                                         start: normStart,
                                         end: normEnd,
+                                        points: [normStart, normEnd],
                                         color: strokeColor,
                                         lineWidth: strokeWidth,
                                         stepNumber: nextStepNumber,
@@ -230,6 +436,9 @@ public struct AnnotationEditorView: View {
                                     )
                                 } else {
                                     activeDraft?.end = normEnd
+                                    if selectedTool == .pen {
+                                        activeDraft?.points.append(normEnd)
+                                    }
                                 }
                             }
                             .onEnded { _ in
@@ -249,110 +458,208 @@ public struct AnnotationEditorView: View {
                 CGFloat(processedBase.width) / CGFloat(max(processedBase.height, 1)),
                 contentMode: .fit
             )
-            .padding(beautifyBackdrop ? backdropPadding : 0)
+            .padding(hasBackdrop ? backdropPadding : 0)
         }
     }
 
+    // MARK: - Drawing Primitives
+
     private func normalize(_ pt: CGPoint, in size: CGSize) -> CGPoint {
         guard size.width > 0, size.height > 0 else { return .zero }
-        return CGPoint(
-            x: min(max(pt.x / size.width, 0), 1),
-            y: min(max(pt.y / size.height, 0), 1)
-        )
+        return CGPoint(x: min(max(pt.x / size.width, 0), 1), y: min(max(pt.y / size.height, 0), 1))
     }
 
     private func denormalize(_ pt: CGPoint, in size: CGSize) -> CGPoint {
         CGPoint(x: pt.x * size.width, y: pt.y * size.height)
     }
 
-    private func draw(item: AnnotationItem, in context: inout GraphicsContext, canvasSize: CGSize) {
+    private func rectFromNormalized(_ s: CGPoint, _ e: CGPoint, in size: CGSize) -> CGRect {
+        let p1 = denormalize(s, in: size)
+        let p2 = denormalize(e, in: size)
+        return CGRect(x: min(p1.x, p2.x), y: min(p1.y, p2.y), width: abs(p2.x - p1.x), height: abs(p2.y - p1.y))
+    }
+
+    private func draw(item: AnnotationItem, in context: inout GraphicsContext, canvasSize: CGSize, sourceImage: CGImage) {
         let p1 = denormalize(item.start, in: canvasSize)
         let p2 = denormalize(item.end, in: canvasSize)
-        let rect = CGRect(
-            x: min(p1.x, p2.x),
-            y: min(p1.y, p2.y),
-            width: abs(p2.x - p1.x),
-            height: abs(p2.y - p1.y)
-        )
+        let rect = rectFromNormalized(item.start, item.end, in: canvasSize)
 
         switch item.tool {
+        case .remark:
+            // 1Capture Remark: Arrow pointing to p1 + rounded callout note box anchored at p2
+            var arrowPath = Path()
+            arrowPath.move(to: p2)
+            arrowPath.addLine(to: p1)
+            let angle = atan2(p1.y - p2.y, p1.x - p2.x)
+            let head: CGFloat = 14
+            arrowPath.move(to: p1)
+            arrowPath.addLine(to: CGPoint(x: p1.x + head * cos(angle + .pi * 0.82), y: p1.y + head * sin(angle + .pi * 0.82)))
+            arrowPath.move(to: p1)
+            arrowPath.addLine(to: CGPoint(x: p1.x + head * cos(angle - .pi * 0.82), y: p1.y + head * sin(angle - .pi * 0.82)))
+            context.stroke(arrowPath, with: .color(item.color), style: StrokeStyle(lineWidth: max(item.lineWidth - 1, 2.5), lineCap: .round))
+
+            let label = item.textValue.isEmpty ? "批注" : item.textValue
+            let boxWidth = max(CGFloat(label.count) * 13 + 24, 72)
+            let boxRect = CGRect(x: p2.x - boxWidth / 2, y: p2.y - 16, width: boxWidth, height: 32)
+            let bubble = Path(roundedRect: boxRect, cornerRadius: 10)
+            context.fill(bubble, with: .color(item.color))
+            context.stroke(bubble, with: .color(.white.opacity(0.65)), lineWidth: 1)
+            context.draw(
+                Text(label).font(.system(size: 13.5, weight: .semibold)).foregroundStyle(.white),
+                at: CGPoint(x: boxRect.midX, y: boxRect.midY)
+            )
+
         case .rectangle:
-            let path = Path(roundedRect: rect, cornerRadius: 4)
-            context.stroke(path, with: .color(item.color), lineWidth: item.lineWidth)
+            context.stroke(Path(roundedRect: rect, cornerRadius: 5), with: .color(item.color), lineWidth: item.lineWidth)
+
         case .ellipse:
-            let path = Path(ellipseIn: rect)
-            context.stroke(path, with: .color(item.color), lineWidth: item.lineWidth)
+            context.stroke(Path(ellipseIn: rect), with: .color(item.color), lineWidth: item.lineWidth)
+
+        case .pen:
+            guard item.points.count >= 2 else { return }
+            var path = Path()
+            path.move(to: denormalize(item.points[0], in: canvasSize))
+            for pt in item.points.dropFirst() {
+                path.addLine(to: denormalize(pt, in: canvasSize))
+            }
+            context.stroke(path, with: .color(item.color), style: StrokeStyle(lineWidth: item.lineWidth, lineCap: .round, lineJoin: .round))
+
         case .highlighter:
             var path = Path()
             path.move(to: p1)
             path.addLine(to: p2)
-            context.stroke(path, with: .color(item.color.opacity(0.38)), style: StrokeStyle(lineWidth: 18, lineCap: .round))
+            context.stroke(path, with: .color(item.color.opacity(0.36)), style: StrokeStyle(lineWidth: 20, lineCap: .round))
+
         case .arrow:
             var path = Path()
             path.move(to: p1)
             path.addLine(to: p2)
             let angle = atan2(p2.y - p1.y, p2.x - p1.x)
-            let headLength: CGFloat = 16
-            let angle1 = angle + .pi * 0.82
-            let angle2 = angle - .pi * 0.82
+            let headLength: CGFloat = 17
             path.move(to: p2)
-            path.addLine(to: CGPoint(x: p2.x + headLength * cos(angle1), y: p2.y + headLength * sin(angle1)))
+            path.addLine(to: CGPoint(x: p2.x + headLength * cos(angle + .pi * 0.82), y: p2.y + headLength * sin(angle + .pi * 0.82)))
             path.move(to: p2)
-            path.addLine(to: CGPoint(x: p2.x + headLength * cos(angle2), y: p2.y + headLength * sin(angle2)))
+            path.addLine(to: CGPoint(x: p2.x + headLength * cos(angle - .pi * 0.82), y: p2.y + headLength * sin(angle - .pi * 0.82)))
             context.stroke(path, with: .color(item.color), style: StrokeStyle(lineWidth: item.lineWidth, lineCap: .round))
+
         case .stepBadge:
-            let badgeRect = CGRect(x: p1.x - 14, y: p1.y - 14, width: 28, height: 28)
+            let badgeRect = CGRect(x: p1.x - 15, y: p1.y - 15, width: 30, height: 30)
             context.fill(Path(ellipseIn: badgeRect), with: .color(item.color))
+            context.stroke(Path(ellipseIn: badgeRect), with: .color(.white), lineWidth: 2)
             context.draw(
                 Text("\(item.stepNumber)").font(.system(size: 14, weight: .bold)).foregroundStyle(.white),
                 at: p1
             )
+
         case .text:
             context.draw(
                 Text(item.textValue).font(.system(size: 18, weight: .semibold)).foregroundStyle(item.color),
                 at: p1,
                 anchor: .topLeading
             )
-        case .mosaic:
-            let dash = StrokeStyle(lineWidth: 1.5, dash: [4, 4])
-            context.stroke(Path(rect), with: .color(.white.opacity(0.7)), style: dash)
+
+        case .zoomLoupe:
+            // Circular 2.2x magnified loupe centered at p1 with radius from drag distance
+            let radius = max(hypot(p2.x - p1.x, p2.y - p1.y), 38)
+            let loupeRect = CGRect(x: p1.x - radius, y: p1.y - radius, width: radius * 2, height: radius * 2)
+            let srcCenterX = item.start.x * CGFloat(sourceImage.width)
+            let srcCenterY = item.start.y * CGFloat(sourceImage.height)
+            let cropRadius = (radius / max(canvasSize.width, 1)) * CGFloat(sourceImage.width) / 2.2
+            let cropRect = CGRect(
+                x: max(srcCenterX - cropRadius, 0),
+                y: max(srcCenterY - cropRadius, 0),
+                width: min(cropRadius * 2, CGFloat(sourceImage.width)),
+                height: min(cropRadius * 2, CGFloat(sourceImage.height))
+            ).integral
+            if let zoomedCG = sourceImage.cropping(to: cropRect) {
+                let circle = Path(ellipseIn: loupeRect)
+                context.drawLayer { layerCtx in
+                    layerCtx.clip(to: circle)
+                    layerCtx.draw(Image(decorative: zoomedCG, scale: 1.0), in: loupeRect)
+                }
+                context.stroke(circle, with: .color(.white), lineWidth: 3)
+                context.stroke(circle, with: .color(item.color), lineWidth: 1.5)
+            }
+
+        case .spotlight:
+            context.stroke(Path(roundedRect: rect, cornerRadius: 8), with: .color(.white.opacity(0.85)), lineWidth: 1.5)
+
+        case .mosaic, .colorfulBlur, .gaussianBlur, .smartErase:
+            if activeDraft?.id == item.id {
+                context.stroke(Path(rect), with: .color(.white.opacity(0.85)), style: StrokeStyle(lineWidth: 1.5, dash: [4, 4]))
+            }
         }
     }
 
-    private func applyMosaicsIfNeeded() -> CGImage {
-        let mosaicItems = items.filter { $0.tool == .mosaic }
-        guard !mosaicItems.isEmpty else { return baseCGImage }
+    // MARK: - CoreImage Pixel Effects (Mosaic / Colorful Blur / Gaussian Blur / Smart Erase)
+
+    private func applyPixelEffectsIfNeeded() -> CGImage {
+        let pixelItems = items.filter {
+            $0.tool == .mosaic || $0.tool == .colorfulBlur || $0.tool == .gaussianBlur || $0.tool == .smartErase
+        }
+        guard !pixelItems.isEmpty else { return currentBaseCGImage }
 
         let ciContext = CIContext()
-        let baseCI = CIImage(cgImage: baseCGImage)
+        let baseCI = CIImage(cgImage: currentBaseCGImage)
         let extent = baseCI.extent
 
-        let pixellate = CIFilter.pixellate()
-        pixellate.inputImage = baseCI
-        pixellate.scale = max(Float(extent.width) / 45.0, 14.0)
-        guard let pixelatedImage = pixellate.outputImage?.cropped(to: extent) else {
-            return baseCGImage
-        }
-
+        var mosaicCI: CIImage?
+        var colorfulCI: CIImage?
+        var gaussianCI: CIImage?
         var composite = baseCI
-        for item in mosaicItems {
+
+        for item in pixelItems {
             let minX = min(item.start.x, item.end.x) * extent.width
             let maxX = max(item.start.x, item.end.x) * extent.width
-            // Core Image Y-axis starts from bottom
             let minY = (1.0 - max(item.start.y, item.end.y)) * extent.height
             let maxY = (1.0 - min(item.start.y, item.end.y)) * extent.height
-            let cropRect = CGRect(x: minX, y: minY, width: max(maxX - minX, 2), height: max(maxY - minY, 2))
-            let patch = pixelatedImage.cropped(to: cropRect)
-            composite = patch.composited(over: composite)
+            let cropRect = CGRect(x: minX, y: minY, width: max(maxX - minX, 4), height: max(maxY - minY, 4)).intersection(extent)
+            guard !cropRect.isEmpty else { continue }
+
+            switch item.tool {
+            case .mosaic:
+                let filtered = mosaicCI ?? CaptureImageProcessor.makeMosaicCI(from: baseCI)
+                mosaicCI = filtered
+                composite = filtered.cropped(to: cropRect).composited(over: composite)
+            case .colorfulBlur:
+                let filtered = colorfulCI ?? CaptureImageProcessor.makeColorfulBlurredCI(from: baseCI)
+                colorfulCI = filtered
+                composite = filtered.cropped(to: cropRect).composited(over: composite)
+            case .gaussianBlur:
+                let filtered = gaussianCI ?? CaptureImageProcessor.makeGaussianBlurredCI(from: baseCI)
+                gaussianCI = filtered
+                composite = filtered.cropped(to: cropRect).composited(over: composite)
+            case .smartErase:
+                composite = CaptureImageProcessor.applySmartErase(to: composite, pixelRect: cropRect, extent: extent)
+            default:
+                break
+            }
         }
 
-        return ciContext.createCGImage(composite, from: extent) ?? baseCGImage
+        return ciContext.createCGImage(composite, from: extent) ?? currentBaseCGImage
+    }
+
+    private func runRemoveBackground() {
+        isProcessingVision = true
+        statusBanner = "Apple Vision 正在智能抠图..."
+        let target = currentBaseCGImage
+        Task { @MainActor in
+            defer { isProcessingVision = false }
+            do {
+                let cutout = try await CaptureImageProcessor.removeBackground(from: target)
+                currentBaseCGImage = cutout
+                statusBanner = "已去除背景（透明 PNG）"
+            } catch {
+                statusBanner = "未检测到可分离前景主体"
+            }
+        }
     }
 
     @MainActor
     private func renderFinalNSImage() -> NSImage? {
-        let exportWidth = CGFloat(baseCGImage.width) + (beautifyBackdrop ? backdropPadding * 2 : 0)
-        let exportHeight = CGFloat(baseCGImage.height) + (beautifyBackdrop ? backdropPadding * 2 : 0)
+        let hasBackdrop = backdropPreset != .none
+        let exportWidth = CGFloat(currentBaseCGImage.width) + (hasBackdrop ? backdropPadding * 2 : 0)
+        let exportHeight = CGFloat(currentBaseCGImage.height) + (hasBackdrop ? backdropPadding * 2 : 0)
         let renderer = ImageRenderer(
             content: annotatedCanvas.frame(width: exportWidth, height: exportHeight)
         )

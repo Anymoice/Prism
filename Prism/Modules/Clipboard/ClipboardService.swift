@@ -25,11 +25,11 @@ public struct ClipboardEntry: Identifiable, Sendable, Equatable {
 
         public var icon: String {
             switch self {
-            case .text: return "doc.plaintext"
-            case .image: return "photo"
-            case .file: return "folder"
+            case .text: return "doc.text.fill"
+            case .image: return "photo.fill"
+            case .file: return "folder.fill"
             case .link: return "link"
-            case .color: return "paintpalette"
+            case .color: return "paintpalette.fill"
             }
         }
     }
@@ -37,6 +37,7 @@ public struct ClipboardEntry: Identifiable, Sendable, Equatable {
     public let id: String
     public let kind: Kind
     public let textContent: String?
+    public let rtfPath: String?
     public let previewTitle: String
     public let mediaPath: String?
     public let contentHash: String
@@ -44,25 +45,33 @@ public struct ClipboardEntry: Identifiable, Sendable, Equatable {
     public let sourceAppName: String?
     public var isPinned: Bool
     public let createdAt: Date
+
+    public var hasRichFormat: Bool {
+        rtfPath != nil
+    }
 }
 
 /// Low-power adaptive clipboard monitor with strict `nspasteboard.org` password & transient data filtering,
-/// SQLite WAL persistence, SHA-256 deduplication, and `CGEvent` direct paste-to-active-window support.
+/// SQLite WAL persistence, RTF/HTML rich-format preservation, SHA-256 deduplication, target app tracking,
+/// and `CGEvent` direct paste-to-target-window support.
 @MainActor
 @Observable
 public final class ClipboardService {
     public static let shared = ClipboardService()
 
     public private(set) var items: [ClipboardEntry] = []
+    public private(set) var targetAppName: String = "当前应用"
+    public private(set) var targetAppBundleID: String?
     public var isTemporarilyPaused: Bool = false
+    public var onOpenSettings: (() -> Void)?
 
     private let db: PrismDatabase
     private var pollTimer: DispatchSourceTimer?
     private var lastChangeCount: Int = NSPasteboard.general.changeCount
-    private var quickPanel: LiquidGlassPanel?
+    private var quickPanel: ClipboardKeyAwarePanel?
     private var suppressNextChangeCount: Int?
+    private var previousFrontApp: NSRunningApplication?
 
-    /// Standard concealed / transient pasteboard markers defined at nspasteboard.org & major password managers
     public static let sensitivePasteboardTypes: Set<String> = [
         "org.nspasteboard.ConcealedType",
         "org.nspasteboard.TransientType",
@@ -74,7 +83,12 @@ public final class ClipboardService {
 
     public init(database: PrismDatabase = .shared) {
         self.db = database
+        ensureRichFormatColumn()
         reloadFromDatabase()
+    }
+
+    private func ensureRichFormatColumn() {
+        db.execute("ALTER TABLE clipboard_items ADD COLUMN rtf_path TEXT;")
     }
 
     public func syncRunningState() {
@@ -92,7 +106,7 @@ public final class ClipboardService {
         lastChangeCount = NSPasteboard.general.changeCount
 
         let timer = DispatchSource.makeTimerSource(queue: .main)
-        timer.schedule(deadline: .now() + .milliseconds(400), repeating: .milliseconds(400), leeway: .milliseconds(200))
+        timer.schedule(deadline: .now() + .milliseconds(350), repeating: .milliseconds(350), leeway: .milliseconds(150))
         timer.setEventHandler { [weak self] in
             MainActor.assumeIsolated {
                 self?.checkPasteboardIfNeeded()
@@ -108,6 +122,17 @@ public final class ClipboardService {
         pollTimer = nil
     }
 
+    public var distinctSourceApps: [String] {
+        var seen = Set<String>()
+        var ordered: [String] = []
+        for item in items {
+            if let name = item.sourceAppName, !name.isEmpty, seen.insert(name).inserted {
+                ordered.append(name)
+            }
+        }
+        return ordered
+    }
+
     public func toggleQuickPanel() {
         guard PrismSettings.shared.isClipboardEnabled else { return }
         if let panel = quickPanel, panel.isVisible {
@@ -115,20 +140,28 @@ public final class ClipboardService {
             return
         }
 
-        let screen = NSScreen.main?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1280, height: 800)
-        let size = NSSize(width: 620, height: 470)
+        // Capture the target app BEFORE showing our clipboard panel
+        if let front = NSWorkspace.shared.frontmostApplication,
+           front.bundleIdentifier != Bundle.main.bundleIdentifier {
+            previousFrontApp = front
+            targetAppName = front.localizedName ?? "当前应用"
+            targetAppBundleID = front.bundleIdentifier
+        }
+
+        let screen = NSScreen.main?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
+        let size = NSSize(width: 860, height: 560)
         let rect = NSRect(
             x: screen.midX - size.width / 2,
-            y: screen.midY - size.height / 2 + 40,
+            y: screen.midY - size.height / 2 + 20,
             width: size.width,
             height: size.height
         )
 
         if let panel = quickPanel {
             panel.setFrame(rect, display: true)
-            panel.orderFrontRegardless()
+            panel.makeKeyAndOrderFront(nil)
         } else {
-            let panel = LiquidGlassPanel(
+            let panel = ClipboardKeyAwarePanel(
                 contentRect: rect,
                 cornerRadius: 22,
                 glassStyle: .regular,
@@ -140,13 +173,21 @@ public final class ClipboardService {
                         self?.quickPanel?.orderOut(nil)
                         self?.pasteToActiveApp(entry: entry, plainTextOnly: plainOnly)
                     },
+                    onCopyOnly: { [weak self] entry in
+                        self?.copyOnly(entry: entry)
+                        self?.quickPanel?.orderOut(nil)
+                    },
+                    onOpenSettings: { [weak self] in
+                        self?.quickPanel?.orderOut(nil)
+                        self?.onOpenSettings?()
+                    },
                     onClose: { [weak self] in
                         self?.quickPanel?.orderOut(nil)
                     }
                 )
             }
             quickPanel = panel
-            panel.orderFrontRegardless()
+            panel.makeKeyAndOrderFront(nil)
         }
     }
 
@@ -173,6 +214,14 @@ public final class ClipboardService {
         return .text
     }
 
+    public static func appIcon(forBundleID bundleID: String?) -> NSImage? {
+        guard let bundleID,
+              let appURL = NSWorkspace.shared.urlForApplication(withBundleIdentifier: bundleID) else {
+            return nil
+        }
+        return NSWorkspace.shared.icon(forFile: appURL.path)
+    }
+
     private func checkPasteboardIfNeeded() {
         let pb = NSPasteboard.general
         let currentCount = pb.changeCount
@@ -197,7 +246,7 @@ public final class ClipboardService {
         let sourceBundle = frontApp?.bundleIdentifier
         let sourceName = frontApp?.localizedName
 
-        // 1. Check file URLs
+        // 1. File URLs
         if let urls = pb.readObjects(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true]) as? [URL],
            !urls.isEmpty {
             let paths = urls.map(\.path).joined(separator: "\n")
@@ -207,6 +256,7 @@ public final class ClipboardService {
             recordEntry(
                 kind: .file,
                 textContent: paths,
+                rtfPath: nil,
                 previewTitle: title,
                 mediaPath: urls.first?.path,
                 hashInput: Data(paths.utf8),
@@ -216,7 +266,7 @@ public final class ClipboardService {
             return
         }
 
-        // 2. Check copied images
+        // 2. Copied Images
         if let image = NSImage(pasteboard: pb),
            let tiff = image.tiffRepresentation,
            let rep = NSBitmapImageRep(data: tiff),
@@ -226,10 +276,11 @@ public final class ClipboardService {
             if !FileManager.default.fileExists(atPath: targetFile.path) {
                 try? pngData.write(to: targetFile, options: .atomic)
             }
-            let title = "图片 (\(rep.pixelsWide) × \(rep.pixelsHigh))"
+            let title = "图像 \(rep.pixelsWide) × \(rep.pixelsHigh)"
             recordEntry(
                 kind: .image,
                 textContent: nil,
+                rtfPath: nil,
                 previewTitle: title,
                 mediaPath: targetFile.path,
                 hashInput: pngData,
@@ -239,15 +290,27 @@ public final class ClipboardService {
             return
         }
 
-        // 3. Check text / URLs / HEX color
+        // 3. Text / Rich Text / URLs / HEX Color
         if let text = pb.string(forType: .string) {
             let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !trimmed.isEmpty else { return }
             let kind = Self.classifyTextKind(trimmed)
-            let preview = String(trimmed.replacingOccurrences(of: "\n", with: " ").prefix(120))
+            let preview = String(trimmed.replacingOccurrences(of: "\n", with: " ").prefix(140))
+
+            var savedRTFPath: String? = nil
+            if kind == .text, let rtfData = pb.data(forType: .rtf) {
+                let rtfHash = sha256Hex(rtfData)
+                let rtfURL = db.clipboardMediaDirectory.appendingPathComponent("\(rtfHash).rtf")
+                if !FileManager.default.fileExists(atPath: rtfURL.path) {
+                    try? rtfData.write(to: rtfURL, options: .atomic)
+                }
+                savedRTFPath = rtfURL.path
+            }
+
             recordEntry(
                 kind: kind,
                 textContent: text,
+                rtfPath: savedRTFPath,
                 previewTitle: preview,
                 mediaPath: nil,
                 hashInput: Data(text.utf8),
@@ -260,6 +323,7 @@ public final class ClipboardService {
     public func recordEntry(
         kind: ClipboardEntry.Kind,
         textContent: String?,
+        rtfPath: String? = nil,
         previewTitle: String,
         mediaPath: String?,
         hashInput: Data,
@@ -269,7 +333,6 @@ public final class ClipboardService {
         let hash = sha256Hex(hashInput)
         let now = Date().timeIntervalSince1970
 
-        // Deduplicate by bumping timestamp if identical content already exists
         if let existing = items.first(where: { $0.contentHash == hash }) {
             db.withConnection { conn in
                 var stmt: OpaquePointer?
@@ -288,8 +351,8 @@ public final class ClipboardService {
         db.withConnection { conn in
             let sql = """
             INSERT INTO clipboard_items
-            (id, kind, text_content, preview_title, media_path, content_hash, source_bundle_id, source_app_name, is_pinned, created_at)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, ?);
+            (id, kind, text_content, rtf_path, preview_title, media_path, content_hash, source_bundle_id, source_app_name, is_pinned, created_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?);
             """
             var stmt: OpaquePointer?
             if sqlite3_prepare_v2(conn, sql, -1, &stmt, nil) == SQLITE_OK {
@@ -300,24 +363,29 @@ public final class ClipboardService {
                 } else {
                     sqlite3_bind_null(stmt, 3)
                 }
-                sqlite3_bind_text(stmt, 4, (previewTitle as NSString).utf8String, -1, nil)
+                if let rtfPath {
+                    sqlite3_bind_text(stmt, 4, (rtfPath as NSString).utf8String, -1, nil)
+                } else {
+                    sqlite3_bind_null(stmt, 4)
+                }
+                sqlite3_bind_text(stmt, 5, (previewTitle as NSString).utf8String, -1, nil)
                 if let mediaPath {
-                    sqlite3_bind_text(stmt, 5, (mediaPath as NSString).utf8String, -1, nil)
+                    sqlite3_bind_text(stmt, 6, (mediaPath as NSString).utf8String, -1, nil)
                 } else {
-                    sqlite3_bind_null(stmt, 5)
+                    sqlite3_bind_null(stmt, 6)
                 }
-                sqlite3_bind_text(stmt, 6, (hash as NSString).utf8String, -1, nil)
+                sqlite3_bind_text(stmt, 7, (hash as NSString).utf8String, -1, nil)
                 if let sourceBundleID {
-                    sqlite3_bind_text(stmt, 7, (sourceBundleID as NSString).utf8String, -1, nil)
-                } else {
-                    sqlite3_bind_null(stmt, 7)
-                }
-                if let sourceAppName {
-                    sqlite3_bind_text(stmt, 8, (sourceAppName as NSString).utf8String, -1, nil)
+                    sqlite3_bind_text(stmt, 8, (sourceBundleID as NSString).utf8String, -1, nil)
                 } else {
                     sqlite3_bind_null(stmt, 8)
                 }
-                sqlite3_bind_double(stmt, 9, now)
+                if let sourceAppName {
+                    sqlite3_bind_text(stmt, 9, (sourceAppName as NSString).utf8String, -1, nil)
+                } else {
+                    sqlite3_bind_null(stmt, 9)
+                }
+                sqlite3_bind_double(stmt, 10, now)
                 sqlite3_step(stmt)
             }
             sqlite3_finalize(stmt)
@@ -345,6 +413,9 @@ public final class ClipboardService {
         if entry.kind == .image, let path = entry.mediaPath {
             try? FileManager.default.removeItem(atPath: path)
         }
+        if let rtf = entry.rtfPath {
+            try? FileManager.default.removeItem(atPath: rtf)
+        }
         db.withConnection { conn in
             var stmt: OpaquePointer?
             if sqlite3_prepare_v2(conn, "DELETE FROM clipboard_items WHERE id = ?;", -1, &stmt, nil) == SQLITE_OK {
@@ -357,16 +428,19 @@ public final class ClipboardService {
     }
 
     public func clearUnpinned() {
-        for item in items where !item.isPinned && item.kind == .image {
-            if let path = item.mediaPath {
+        for item in items where !item.isPinned {
+            if item.kind == .image, let path = item.mediaPath {
                 try? FileManager.default.removeItem(atPath: path)
+            }
+            if let rtf = item.rtfPath {
+                try? FileManager.default.removeItem(atPath: rtf)
             }
         }
         db.execute("DELETE FROM clipboard_items WHERE is_pinned = 0;")
         reloadFromDatabase()
     }
 
-    public func pasteToActiveApp(entry: ClipboardEntry, plainTextOnly: Bool) {
+    public func copyOnly(entry: ClipboardEntry, plainTextOnly: Bool = false) {
         let pb = NSPasteboard.general
         pb.clearContents()
 
@@ -385,17 +459,29 @@ public final class ClipboardService {
                 pb.setString(text, forType: .string)
             }
         case .text, .link, .color:
+            if !plainTextOnly,
+               let rtfPath = entry.rtfPath,
+               let rtfData = try? Data(contentsOf: URL(fileURLWithPath: rtfPath)) {
+                pb.setData(rtfData, forType: .rtf)
+            }
             if let text = entry.textContent {
                 pb.setString(text, forType: .string)
             }
         }
 
         suppressNextChangeCount = pb.changeCount
+    }
 
-        // Synthesize Cmd+V directly into the active window when Accessibility is authorized
+    public func pasteToActiveApp(entry: ClipboardEntry, plainTextOnly: Bool) {
+        copyOnly(entry: entry, plainTextOnly: plainTextOnly)
+
+        if let target = previousFrontApp, !target.isTerminated {
+            target.activate(options: [])
+        }
+
         guard PermissionsCenter.shared.hasAccessibility else { return }
         Task { @MainActor in
-            try? await Task.sleep(for: .milliseconds(60))
+            try? await Task.sleep(for: .milliseconds(75))
             let src = CGEventSource(stateID: .combinedSessionState)
             let keyV = CGKeyCode(kVK_ANSI_V)
             let down = CGEvent(keyboardEventSource: src, virtualKey: keyV, keyDown: true)
@@ -411,7 +497,7 @@ public final class ClipboardService {
         var loaded: [ClipboardEntry] = []
         db.withConnection { conn in
             let sql = """
-            SELECT id, kind, text_content, preview_title, media_path, content_hash,
+            SELECT id, kind, text_content, rtf_path, preview_title, media_path, content_hash,
                    source_bundle_id, source_app_name, is_pinned, created_at
             FROM clipboard_items
             ORDER BY is_pinned DESC, created_at DESC
@@ -423,19 +509,21 @@ public final class ClipboardService {
                     let id = Self.columnString(stmt, 0) ?? UUID().uuidString
                     let kindRaw = Self.columnString(stmt, 1) ?? "text"
                     let textContent = Self.columnString(stmt, 2)
-                    let preview = Self.columnString(stmt, 3) ?? ""
-                    let mediaPath = Self.columnString(stmt, 4)
-                    let hash = Self.columnString(stmt, 5) ?? ""
-                    let bundleID = Self.columnString(stmt, 6)
-                    let appName = Self.columnString(stmt, 7)
-                    let pinned = sqlite3_column_int(stmt, 8) != 0
-                    let ts = sqlite3_column_double(stmt, 9)
+                    let rtfPath = Self.columnString(stmt, 3)
+                    let preview = Self.columnString(stmt, 4) ?? ""
+                    let mediaPath = Self.columnString(stmt, 5)
+                    let hash = Self.columnString(stmt, 6) ?? ""
+                    let bundleID = Self.columnString(stmt, 7)
+                    let appName = Self.columnString(stmt, 8)
+                    let pinned = sqlite3_column_int(stmt, 9) != 0
+                    let ts = sqlite3_column_double(stmt, 10)
 
                     loaded.append(
                         ClipboardEntry(
                             id: id,
                             kind: ClipboardEntry.Kind(rawValue: kindRaw) ?? .text,
                             textContent: textContent,
+                            rtfPath: rtfPath,
                             previewTitle: preview,
                             mediaPath: mediaPath,
                             contentHash: hash,
@@ -482,5 +570,12 @@ public final class ClipboardService {
     private static func columnString(_ stmt: OpaquePointer?, _ index: Int32) -> String? {
         guard let cStr = sqlite3_column_text(stmt, index) else { return nil }
         return String(cString: cStr)
+    }
+}
+
+@MainActor
+private final class ClipboardKeyAwarePanel: LiquidGlassPanel {
+    override func cancelOperation(_ sender: Any?) {
+        orderOut(nil)
     }
 }
