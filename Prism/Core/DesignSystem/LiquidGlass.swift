@@ -21,7 +21,7 @@ public final class LiquidGlassPanel: NSPanel {
     ) {
         var mask: NSWindow.StyleMask = [.borderless, .fullSizeContentView]
         if !activatesApp {
-            mask.insert(.nonActivatingPanel)
+            mask.insert(.nonactivatingPanel)
         }
 
         let hosting = NSHostingView(rootView: rootView())

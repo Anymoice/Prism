@@ -546,7 +546,7 @@ private struct HDRLiveTextImageContainer: NSViewRepresentable {
             analysisTask = Task { @MainActor [weak self] in
                 guard let self else { return }
                 let config = ImageAnalyzer.Configuration([.text, .machineReadableCode])
-                if let result = try? await self.analyzer.analyze(image, configuration: config),
+                if let result = try? await self.analyzer.analyze(image, orientation: .up, configuration: config),
                    !Task.isCancelled {
                     self.overlayView?.analysis = result
                     self.overlayView?.preferredInteractionTypes = .automatic

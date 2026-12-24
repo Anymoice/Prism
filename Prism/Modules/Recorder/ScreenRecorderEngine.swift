@@ -246,7 +246,7 @@ public final class ScreenRecorderEngine: NSObject {
 
         let panel = NSPanel(
             contentRect: rect,
-            styleMask: [.borderless, .nonActivatingPanel],
+            styleMask: [.borderless, .nonactivatingPanel],
             backing: .buffered,
             defer: false
         )
@@ -500,12 +500,17 @@ private final class StreamSampleForwarder: NSObject, SCStreamOutput, @unchecked 
         }
     }
 
-    func finishWriting() async {
-        if isGIF {
-            lock.lock()
+    private func drainGIFFrames() -> [CGImage] {
+        lock.withLock {
             let frames = gifFrames
             gifFrames.removeAll()
-            lock.unlock()
+            return frames
+        }
+    }
+
+    func finishWriting() async {
+        if isGIF {
+            let frames = drainGIFFrames()
             guard !frames.isEmpty,
                   let dest = CGImageDestinationCreateWithURL(
                       outputURL as CFURL,

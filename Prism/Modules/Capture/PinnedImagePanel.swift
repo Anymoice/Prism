@@ -65,7 +65,7 @@ public final class PinnedImagePanel: NSPanel {
 
         super.init(
             contentRect: contentRect,
-            styleMask: [.borderless, .nonActivatingPanel, .resizable],
+            styleMask: [.borderless, .nonactivatingPanel, .resizable],
             backing: .buffered,
             defer: false
         )
