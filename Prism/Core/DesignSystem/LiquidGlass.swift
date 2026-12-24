@@ -7,7 +7,7 @@ import SwiftUI
 /// Pre-measures `NSHostingView` and assigns it directly to `glassView.contentView` before mounting
 /// onto the panel to guarantee WindowServer refraction and avoid AttributeGraph layout races.
 @MainActor
-public final class LiquidGlassPanel: NSPanel {
+open class LiquidGlassPanel: NSPanel {
     public let glassView: NSGlassEffectView
 
     public init<Content: View>(
