@@ -201,13 +201,20 @@ public struct PrismWorkspaceView: View {
     }
 
     private var modularSettingsView: some View {
-        ScrollView {
+        let updater = GitHubUpdateChecker.shared
+        let permissions = PermissionsCenter.shared
+
+        return ScrollView {
             VStack(alignment: .leading, spacing: 18) {
+                softwareUpdateCard(updater: updater)
+
+                permissionsTroubleshooterCard(permissions: permissions)
+
                 Text("七大原生模块独立启停开关（关闭即彻底卸载对应后台监听与内存）")
                     .font(.headline)
 
                 VStack(spacing: 10) {
-                    moduleSwitchRow("1. 截图、置顶贴图、标注与离线 OCR", subtitle: "快捷键 ⌥A / ⌥W / ⌥O", isOn: $settings.isCaptureEnabled)
+                    moduleSwitchRow("1. 截图、置顶贴图、标注与离线 OCR", subtitle: "快捷键 ⌥A / ⌥W / ⌥O / 双击修饰键", isOn: $settings.isCaptureEnabled)
                     moduleSwitchRow("2. 高清录屏、系统内录与按键回显", subtitle: "快捷键 ⌥R", isOn: $settings.isRecorderEnabled)
                     moduleSwitchRow("3. 剪贴板历史中心（自动过滤密码）", subtitle: "快捷键 ⌥V · 关闭后停止剪贴板定时器", isOn: $settings.isClipboardEnabled)
                     moduleSwitchRow("4. 原生解压缩与清净归档器", subtitle: "支持 ZIP / 7Z / RAR / TAR / AAR", isOn: $settings.isArchiveEnabled)
@@ -236,6 +243,170 @@ public struct PrismWorkspaceView: View {
             }
             .padding(24)
         }
+        .task {
+            permissions.refreshStatuses()
+            await permissions.probeScreenCaptureLive()
+        }
+    }
+
+    private func softwareUpdateCard(updater: GitHubUpdateChecker) -> some View {
+        VStack(alignment: .leading, spacing: 12) {
+            HStack(spacing: 14) {
+                Image(nsImage: NSApp.applicationIconImage)
+                    .resizable()
+                    .frame(width: 48, height: 48)
+                    .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+
+                VStack(alignment: .leading, spacing: 3) {
+                    Text("Prism（棱镜） v\(updater.currentVersion) (Build \(updater.currentBuildNumber))")
+                        .font(.headline)
+                    Text("macOS 26+ 原生 Liquid Glass 全能效率套件 · GitHub Releases 自动检测")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+
+                Spacer()
+
+                Toggle("启动时自动检查更新", isOn: Bindable(updater).autoCheckEnabled)
+                    .toggleStyle(.switch)
+                    .controlSize(.small)
+                    .font(.caption)
+
+                Button {
+                    Task { await updater.checkForUpdates(userInitiated: true) }
+                } label: {
+                    Label("检查更新", systemImage: "arrow.triangle.2.circlepath")
+                }
+                .buttonStyle(.glassProminent)
+            }
+
+            switch updater.state {
+            case .idle:
+                EmptyView()
+            case .checking:
+                HStack(spacing: 8) {
+                    ProgressView().controlSize(.small)
+                    Text("正在查询 GitHub Releases 最新版本...")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+            case .upToDate(let latest):
+                Label("当前已是最新版本（v\(latest)）", systemImage: "checkmark.circle.fill")
+                    .font(.caption.weight(.medium))
+                    .foregroundStyle(.green)
+            case .updateAvailable(let release):
+                VStack(alignment: .leading, spacing: 8) {
+                    HStack {
+                        Label("发现新版本 \(release.tagName)", systemImage: "sparkles")
+                            .font(.subheadline.bold())
+                            .foregroundStyle(.blue)
+                        if let size = release.dmgSizeBytes {
+                            Text("(\(ByteCountFormatter.string(fromByteCount: size, countStyle: .file)))")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                        Spacer()
+                        Button("下载并打开 Prism.dmg") {
+                            Task { await updater.downloadAndMountDMG(for: release) }
+                        }
+                        .buttonStyle(.glassProminent)
+                        .controlSize(.small)
+
+                        Button("查看更新日志") {
+                            NSWorkspace.shared.open(release.htmlURL)
+                        }
+                        .buttonStyle(.glass)
+                        .controlSize(.small)
+                    }
+
+                    if !release.notes.isEmpty {
+                        Text(release.notes)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .lineLimit(4)
+                    }
+                }
+                .padding(12)
+                .background(RoundedRectangle(cornerRadius: 12).fill(.primary.opacity(0.06)))
+            case .downloading(_, let release):
+                HStack(spacing: 8) {
+                    ProgressView().controlSize(.small)
+                    Text("正在下载 Prism-\(release.tagName).dmg 到「下载」目录并自动解除隔离属性...")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+            case .downloaded(let localDMG, let release):
+                HStack {
+                    Label("已下载并打开 Prism-\(release.tagName).dmg，请拖入 Applications 覆盖安装。", systemImage: "checkmark.seal.fill")
+                        .font(.caption.weight(.medium))
+                        .foregroundStyle(.green)
+                    Spacer()
+                    Button("再次打开 DMG") {
+                        NSWorkspace.shared.open(localDMG)
+                    }
+                    .buttonStyle(.glass)
+                    .controlSize(.small)
+                }
+            case .failed(let message):
+                Label(message, systemImage: "exclamationmark.triangle.fill")
+                    .font(.caption)
+                    .foregroundStyle(.orange)
+            }
+        }
+        .padding(16)
+        .prismGlassCard(cornerRadius: 18)
+    }
+
+    private func permissionsTroubleshooterCard(permissions: PermissionsCenter) -> some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack {
+                Text("系统权限状态与授权排障")
+                    .font(.headline)
+                Spacer()
+                Button("重启 Prism 生效") {
+                    permissions.relaunchSelf()
+                }
+                .buttonStyle(.glass)
+                .controlSize(.small)
+
+                Button("已授权仍弹窗？重置旧签名缓存并重启") {
+                    permissions.resetStaleTCCAndRelaunch()
+                }
+                .buttonStyle(.glass)
+                .controlSize(.small)
+            }
+
+            HStack(spacing: 12) {
+                Label(
+                    permissions.hasScreenCapture ? "屏幕录制：已授权" : "屏幕录制：未授权",
+                    systemImage: permissions.hasScreenCapture ? "checkmark.circle.fill" : "exclamationmark.triangle.fill"
+                )
+                .foregroundStyle(permissions.hasScreenCapture ? .green : .orange)
+
+                Label(
+                    permissions.hasAccessibility ? "辅助功能：已授权" : "辅助功能：未授权",
+                    systemImage: permissions.hasAccessibility ? "checkmark.circle.fill" : "exclamationmark.triangle.fill"
+                )
+                .foregroundStyle(permissions.hasAccessibility ? .green : .orange)
+
+                Label(
+                    permissions.hasInputMonitoring ? "输入监控：已授权" : "输入监控：未授权",
+                    systemImage: permissions.hasInputMonitoring ? "checkmark.circle.fill" : "exclamationmark.triangle.fill"
+                )
+                .foregroundStyle(permissions.hasInputMonitoring ? .green : .orange)
+
+                Spacer()
+
+                Button("打开系统隐私设置") {
+                    permissions.openSystemSettingsPane("Privacy_ScreenCapture")
+                }
+                .buttonStyle(.glass)
+                .controlSize(.small)
+            }
+            .font(.caption.weight(.medium))
+        }
+        .padding(16)
+        .prismGlassCard(cornerRadius: 18)
     }
 
     private func moduleSwitchRow(_ title: String, subtitle: String, isOn: Binding<Bool>) -> some View {

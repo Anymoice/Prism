@@ -61,8 +61,11 @@ public final class ScreenRecorderEngine: NSObject {
 
     public func startRecordingWithCountdown(cropRect: CGRect? = nil) async {
         guard PrismSettings.shared.isRecorderEnabled, !isRecording else { return }
-        guard PermissionsCenter.shared.requestScreenCaptureIfNeeded() else {
-            PermissionsCenter.shared.openSystemSettingsPane("Privacy_ScreenCapture")
+        let liveOK = await PermissionsCenter.shared.probeScreenCaptureLive()
+        if !liveOK {
+            PermissionsCenter.shared.presentScreenCaptureTroubleshooter(
+                error: NSError(domain: "Prism.TCC", code: -1, userInfo: [NSLocalizedDescriptionKey: "ScreenCaptureKit 未获得授权"])
+            )
             return
         }
         let countdown = PrismSettings.shared.recorderCountdownSeconds
@@ -74,10 +77,6 @@ public final class ScreenRecorderEngine: NSObject {
 
     public func startRecordingFullScreen(cropRect: CGRect? = nil) async {
         guard PrismSettings.shared.isRecorderEnabled, !isRecording else { return }
-        guard PermissionsCenter.shared.requestScreenCaptureIfNeeded() else {
-            PermissionsCenter.shared.openSystemSettingsPane("Privacy_ScreenCapture")
-            return
-        }
 
         let settings = PrismSettings.shared
         if settings.recordMicrophone {
@@ -167,7 +166,7 @@ public final class ScreenRecorderEngine: NSObject {
             startTimer()
         } catch {
             await cleanupAfterStop()
-            NSSound.beep()
+            PermissionsCenter.shared.presentScreenCaptureTroubleshooter(error: error)
         }
     }
 

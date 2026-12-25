@@ -120,6 +120,9 @@ public struct OnboardingTakeoverView: View {
             manager.refreshStatuses()
             permissions.refreshStatuses()
         }
+        .task {
+            await permissions.probeScreenCaptureLive()
+        }
     }
 
     private var headerSection: some View {
@@ -127,9 +130,9 @@ public struct OnboardingTakeoverView: View {
             Image(systemName: "prism.fill")
                 .symbolRenderingMode(.hierarchical)
                 .font(.system(size: 42, weight: .semibold))
-                .foregroundStyle(.cyan)
+                .foregroundStyle(.primary)
                 .frame(width: 64, height: 64)
-                .prismGlassCard(cornerRadius: 18, tint: .cyan)
+                .prismGlassCard(cornerRadius: 18)
 
             VStack(alignment: .leading, spacing: 4) {
                 Text("欢迎使用 Prism（棱镜）")
@@ -143,8 +146,22 @@ public struct OnboardingTakeoverView: View {
 
     private var permissionsSection: some View {
         VStack(alignment: .leading, spacing: 10) {
-            Text("2. 按需系统权限状态（自用非沙盒全功能模式）")
-                .font(.headline)
+            HStack {
+                Text("2. 按需系统权限状态（自用非沙盒全功能模式）")
+                    .font(.headline)
+                Spacer()
+                Button("重启 Prism 生效") {
+                    permissions.relaunchSelf()
+                }
+                .buttonStyle(.glass)
+                .controlSize(.small)
+
+                Button("已授权仍弹窗？重置缓存并重启") {
+                    permissions.resetStaleTCCAndRelaunch()
+                }
+                .buttonStyle(.glass)
+                .controlSize(.small)
+            }
 
             GlassEffectContainer(spacing: 12) {
                 HStack(spacing: 12) {
@@ -153,9 +170,7 @@ public struct OnboardingTakeoverView: View {
                         granted: permissions.hasScreenCapture,
                         actionTitle: "授权"
                     ) {
-                        if !permissions.requestScreenCaptureIfNeeded() {
-                            permissions.openSystemSettingsPane("Privacy_ScreenCapture")
-                        }
+                        permissions.requestScreenCaptureExplicitly()
                     }
 
                     permissionPill(
@@ -171,7 +186,7 @@ public struct OnboardingTakeoverView: View {
                         granted: permissions.hasInputMonitoring,
                         actionTitle: "授权"
                     ) {
-                        if !permissions.requestInputMonitoringIfNeeded() {
+                        if !permissions.requestInputMonitoringIfNeeded(prompt: true) {
                             permissions.openSystemSettingsPane("Privacy_ListenEvent")
                         }
                     }

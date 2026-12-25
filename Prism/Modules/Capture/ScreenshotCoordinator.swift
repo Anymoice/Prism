@@ -41,10 +41,6 @@ public final class ScreenshotCoordinator {
 
     public func startCapture(mode: CaptureMode, delaySeconds: Int = 0) {
         guard PrismSettings.shared.isCaptureEnabled else { return }
-        guard PermissionsCenter.shared.requestScreenCaptureIfNeeded() else {
-            PermissionsCenter.shared.openSystemSettingsPane("Privacy_ScreenCapture")
-            return
-        }
 
         Task { @MainActor in
             if delaySeconds > 0 {
@@ -101,7 +97,7 @@ public final class ScreenshotCoordinator {
                 directOCR: mode == .interactiveOCR
             )
         } catch {
-            NSSound.beep()
+            PermissionsCenter.shared.presentScreenCaptureTroubleshooter(error: error)
         }
     }
 

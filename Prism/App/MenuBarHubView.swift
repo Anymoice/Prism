@@ -72,16 +72,25 @@ public struct MenuBarHubView: View {
     }
 
     private var headerBar: some View {
-        HStack {
+        let updater = GitHubUpdateChecker.shared
+        return HStack {
             Image(systemName: "prism.fill")
-                .foregroundStyle(.cyan)
+                .foregroundStyle(.primary)
                 .font(.title3)
             Text("Prism")
                 .font(.headline.bold())
-            Text("macOS 26 Liquid Glass")
-                .font(.caption2)
+            Text("v\(updater.currentVersion)")
+                .font(.caption2.monospacedDigit())
                 .foregroundStyle(.secondary)
             Spacer()
+            if updater.hasAvailableUpdate {
+                Button("有新版本") {
+                    onDismissHub?()
+                    onOpenWorkspace?(.settings)
+                }
+                .buttonStyle(.glassProminent)
+                .controlSize(.mini)
+            }
             Button {
                 onDismissHub?()
                 onOpenWorkspace?(.settings)
@@ -90,7 +99,7 @@ public struct MenuBarHubView: View {
             }
             .buttonStyle(.glass)
             .controlSize(.small)
-            .help("模块开关与默认文件关联接管")
+            .help("模块开关、检查更新与默认文件关联接管")
         }
     }
 

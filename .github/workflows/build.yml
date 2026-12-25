@@ -110,7 +110,7 @@ jobs:
             ls -la build/Build/Products || true
             exit 1
           fi
-          codesign --force --deep --sign - --entitlements Prism/Supporting/Prism.entitlements "$APP_PATH"
+          codesign --force --deep --sign - --identifier com.anymoice.Prism --entitlements Prism/Supporting/Prism.entitlements "$APP_PATH"
           ditto -c -k --keepParent "$APP_PATH" Prism-macOS.zip
 
           rm -rf dmg_root Prism.dmg
@@ -146,13 +146,13 @@ jobs:
         run: |
           TAG_NAME="${GITHUB_REF_NAME}"
           if [[ "$TAG_NAME" != v* ]]; then
-            TAG_NAME="v0.2.0"
+            TAG_NAME="v0.3.0"
           fi
           if gh release view "$TAG_NAME" >/dev/null 2>&1; then
             gh release upload "$TAG_NAME" Prism.dmg Prism-macOS.zip --clobber
           else
             gh release create "$TAG_NAME" Prism.dmg Prism-macOS.zip \
-              --title "Prism ${TAG_NAME} — macOS 26+ Native Liquid Glass Toolkit" \
-              --notes "Prism ${TAG_NAME}（macOS 26.0+ 原生 Liquid Glass 全能效率工具套件 Universal 安装包）：包含 Prism.dmg 拖拽安装镜像（含 Applications 快捷入口）与 Prism-macOS.zip。自用版采用 Ad-hoc 签名，首次从浏览器下载拖入 /Applications 后如遇系统拦截可执行：xattr -cr /Applications/Prism.app"
+              --title "Prism ${TAG_NAME} — TCC Permission Fix, Monochrome Light/Dark Icon & In-App Updater" \
+              --notes "Prism ${TAG_NAME}（macOS 26.0+ 原生 Liquid Glass 全能效率套件）：1) 修复已授权后依然反复弹出屏幕录制授权框的 macOS TCC 缓存 Bug，新增一键重置旧签名缓存并重启；2) 全新黑白极简棱镜图标，自动适配浅色/深色外观；3) 设置页新增 GitHub Releases 自动检查更新与一键下载挂载 Prism.dmg。"
           fi
 

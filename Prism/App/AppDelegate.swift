@@ -42,6 +42,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegat
         ClipboardService.shared.onOpenSettings = { [weak self] in
             self?.openMainWorkspace(section: .settings)
         }
+        GitHubUpdateChecker.shared.checkOnLaunchIfEnabled()
 
         if !PrismSettings.shared.hasCompletedOnboarding {
             presentOnboardingWindow()

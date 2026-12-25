@@ -111,4 +111,11 @@ final class PrismCoreTests: XCTestCase {
         XCTAssertEqual(wellness.todayTotalSeconds, 180, accuracy: 0.1)
         XCTAssertEqual(wellness.todayApps.first?.appName, "Xcode")
     }
+
+    func testGitHubUpdateCheckerVersionComparison() {
+        XCTAssertTrue(GitHubUpdateChecker.isVersion("v0.4.0", newerThan: "0.3.0"))
+        XCTAssertTrue(GitHubUpdateChecker.isVersion("1.0.0", newerThan: "0.9.9"))
+        XCTAssertFalse(GitHubUpdateChecker.isVersion("v0.3.0", newerThan: "0.3.0"))
+        XCTAssertFalse(GitHubUpdateChecker.isVersion("0.2.9", newerThan: "0.3.0"))
+    }
 }
