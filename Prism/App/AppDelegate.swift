@@ -42,6 +42,9 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegat
         ClipboardService.shared.onOpenSettings = { [weak self] in
             self?.openMainWorkspace(section: .settings)
         }
+        CommandPaletteCoordinator.shared.onOpenWorkspaceSection = { [weak self] section in
+            self?.openMainWorkspace(section: section)
+        }
         GitHubUpdateChecker.shared.checkOnLaunchIfEnabled()
 
         if !PrismSettings.shared.hasCompletedOnboarding {
@@ -78,8 +81,12 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegat
                 ScreenRecorderEngine.shared.toggleRecording()
             case .toggleClipboard:
                 ClipboardService.shared.toggleQuickPanel()
+            case .pasteNextInStack:
+                ClipboardService.shared.pasteNextFromStack()
             case .triggerBreak:
                 WellnessCoordinator.shared.triggerBreakNow(kind: .micro)
+            case .commandPalette:
+                CommandPaletteCoordinator.shared.toggle()
             }
         }
     }
@@ -162,6 +169,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegat
         win.styleMask = [.titled, .closable, .resizable, .miniaturizable, .fullSizeContentView]
         win.setContentSize(NSSize(width: 1060, height: 700))
         win.center()
+        win.setFrameAutosaveName("PrismMainWorkspaceWindow")
         win.delegate = self
         workspaceWindow = win
         DockPolicyCoordinator.shared.registerRegularWindow(win)

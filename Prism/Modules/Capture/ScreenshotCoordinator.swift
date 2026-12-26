@@ -345,6 +345,41 @@ private final class UnifiedCaptureOverlayWindow: NSWindow {
     }
 }
 
+private enum InlineCaptureTool: String, CaseIterable, Identifiable {
+    case none = "移动选区"
+    case arrow = "箭头"
+    case rectangle = "矩形"
+    case ellipse = "椭圆"
+    case pen = "画笔"
+    case mosaic = "马赛克"
+    case stepBadge = "序号"
+
+    var id: String { rawValue }
+
+    var icon: String {
+        switch self {
+        case .none: return "arrow.up.and.down.and.arrow.left.and.right"
+        case .arrow: return "arrow.up.right"
+        case .rectangle: return "rectangle"
+        case .ellipse: return "circle"
+        case .pen: return "pencil.tip"
+        case .mosaic: return "checkerboard.rectangle"
+        case .stepBadge: return "1.circle.fill"
+        }
+    }
+}
+
+private struct InlineAnnotationStroke: Identifiable {
+    let id = UUID()
+    let tool: InlineCaptureTool
+    var start: CGPoint // normalized 0...1 relative to lockedSelection
+    var end: CGPoint
+    var points: [CGPoint]
+    let color: NSColor
+    let lineWidth: CGFloat
+    let stepNumber: Int
+}
+
 private struct UnifiedCaptureOverlayView: View {
     let snapshot: CGImage
     let screenFrame: CGRect
@@ -358,9 +393,21 @@ private struct UnifiedCaptureOverlayView: View {
     @State private var dragStart: CGPoint?
     @State private var dragCurrent: CGPoint?
     @State private var lockedSelection: CGRect?
+    @State private var movingInitialRect: CGRect?
     @State private var sampledHex: String = "#FFFFFF"
     @State private var sampledRGB: String = "255, 255, 255"
     @State private var magnifierCrop: CGImage?
+
+    // Inline on-selection annotation state
+    @State private var inlineTool: InlineCaptureTool = .none
+    @State private var inlineColor: NSColor = .systemRed
+    @State private var inlineStrokes: [InlineAnnotationStroke] = []
+    @State private var activeInlineStroke: InlineAnnotationStroke?
+    @State private var inlineStepCounter: Int = 1
+    @State private var isRedacting: Bool = false
+    @State private var inlineStatusHint: String?
+
+    private let quickColors: [NSColor] = [.systemRed, .systemOrange, .systemYellow, .systemGreen, .systemBlue, .white]
 
     var body: some View {
         GeometryReader { geo in
@@ -383,28 +430,62 @@ private struct UnifiedCaptureOverlayView: View {
                                 .position(x: rect.midX, y: rect.midY)
                         )
 
+                    // Inline vector/mosaic annotations drawn directly over the selection
+                    if lockedSelection != nil && (!inlineStrokes.isEmpty || activeInlineStroke != nil) {
+                        Canvas { ctx, size in
+                            let all = inlineStrokes + (activeInlineStroke.map { [$0] } ?? [])
+                            for s in all {
+                                drawInlineStroke(s, in: &ctx, size: size)
+                            }
+                        }
+                        .frame(width: rect.width, height: rect.height)
+                        .position(x: rect.midX, y: rect.midY)
+                        .allowsHitTesting(false)
+                    }
+
                     Rectangle()
                         .strokeBorder(Color.cyan, lineWidth: 1.8)
                         .frame(width: rect.width, height: rect.height)
                         .position(x: rect.midX, y: rect.midY)
 
-                    // Size & color badge above selection
-                    Text("\(Int(rect.width)) × \(Int(rect.height))  ·  \(sampledHex)")
-                        .font(.system(size: 11.5, weight: .semibold, design: .monospaced))
-                        .padding(.horizontal, 10)
-                        .padding(.vertical, 5)
-                        .prismClearGlassCapsule()
-                        .position(
-                            x: min(max(rect.midX, 110), geo.size.width - 110),
-                            y: max(rect.minY - 20, 26)
-                        )
+                    // Corner indicator dots when selection is locked
+                    if lockedSelection != nil {
+                        ForEach(0..<4, id: \.self) { corner in
+                            let cx = (corner == 0 || corner == 2) ? rect.minX : rect.maxX
+                            let cy = (corner == 0 || corner == 1) ? rect.minY : rect.maxY
+                            Circle()
+                                .fill(Color.white)
+                                .overlay(Circle().stroke(Color.cyan, lineWidth: 1.5))
+                                .frame(width: 8, height: 8)
+                                .position(x: cx, y: cy)
+                                .allowsHitTesting(false)
+                        }
+                    }
 
-                    // 1Capture-style Attached Floating Liquid Glass Action Bar below locked selection
+                    // Size & color badge above selection
+                    HStack(spacing: 8) {
+                        Text("\(Int(rect.width)) × \(Int(rect.height))  ·  \(sampledHex)")
+                            .font(.system(size: 11.5, weight: .semibold, design: .monospaced))
+                        if let inlineStatusHint {
+                            Text(inlineStatusHint)
+                                .font(.system(size: 11, weight: .medium))
+                                .foregroundStyle(.cyan)
+                        }
+                    }
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 5)
+                    .prismClearGlassCapsule()
+                    .position(
+                        x: min(max(rect.midX, 150), geo.size.width - 150),
+                        y: max(rect.minY - 22, 28)
+                    )
+
+                    // Attached Floating Liquid Glass Action Bar + Inline Annotation Strip below locked selection
                     if lockedSelection != nil {
                         attachedActionBar(for: rect, canvasSize: geo.size)
                             .position(
-                                x: min(max(rect.midX, 340), geo.size.width - 340),
-                                y: min(rect.maxY + 34, geo.size.height - 34)
+                                x: min(max(rect.midX, 380), geo.size.width - 380),
+                                y: min(rect.maxY + 52, geo.size.height - 56)
                             )
                     }
                 }
@@ -432,13 +513,66 @@ private struct UnifiedCaptureOverlayView: View {
             .gesture(
                 DragGesture(minimumDistance: 0)
                     .onChanged { value in
-                        lockedSelection = nil
+                        if let locked = lockedSelection {
+                            if inlineTool != .none {
+                                // Inline annotate directly inside lockedSelection
+                                let normStart = normalizeToRect(value.startLocation, rect: locked)
+                                let normEnd = normalizeToRect(value.location, rect: locked)
+                                if activeInlineStroke == nil {
+                                    activeInlineStroke = InlineAnnotationStroke(
+                                        tool: inlineTool,
+                                        start: normStart,
+                                        end: normEnd,
+                                        points: [normStart, normEnd],
+                                        color: inlineColor,
+                                        lineWidth: 3.5,
+                                        stepNumber: inlineStepCounter
+                                    )
+                                } else {
+                                    activeInlineStroke?.end = normEnd
+                                    if inlineTool == .pen {
+                                        activeInlineStroke?.points.append(normEnd)
+                                    }
+                                }
+                                return
+                            } else if locked.contains(value.startLocation) || movingInitialRect != nil {
+                                // Drag to reposition the locked selection
+                                let base = movingInitialRect ?? locked
+                                movingInitialRect = base
+                                let dx = value.location.x - value.startLocation.x
+                                let dy = value.location.y - value.startLocation.y
+                                let newX = min(max(base.origin.x + dx, 0), geo.size.width - base.width)
+                                let newY = min(max(base.origin.y + dy, 0), geo.size.height - base.height)
+                                lockedSelection = CGRect(x: newX, y: newY, width: base.width, height: base.height)
+                                return
+                            } else {
+                                // Dragging outside starts a fresh selection
+                                lockedSelection = nil
+                                inlineStrokes.removeAll()
+                                inlineStepCounter = 1
+                            }
+                        }
+
                         if dragStart == nil { dragStart = value.startLocation }
                         dragCurrent = value.location
                         hoverPoint = value.location
                         updateColorAndMagnifier(at: value.location)
                     }
                     .onEnded { value in
+                        if movingInitialRect != nil {
+                            movingInitialRect = nil
+                            return
+                        }
+                        if let finalized = activeInlineStroke {
+                            inlineStrokes.append(finalized)
+                            if finalized.tool == .stepBadge {
+                                inlineStepCounter += 1
+                            }
+                            activeInlineStroke = nil
+                            return
+                        }
+                        if lockedSelection != nil { return }
+
                         let dist = hypot(value.location.x - value.startLocation.x, value.location.y - value.startLocation.y)
                         let resolved: CGRect?
                         if dist < 5, let snapped = snappedWindowRect() {
@@ -465,9 +599,73 @@ private struct UnifiedCaptureOverlayView: View {
         .ignoresSafeArea()
     }
 
+    private func normalizeToRect(_ pt: CGPoint, rect: CGRect) -> CGPoint {
+        guard rect.width > 0, rect.height > 0 else { return .zero }
+        return CGPoint(
+            x: min(max((pt.x - rect.minX) / rect.width, 0), 1),
+            y: min(max((pt.y - rect.minY) / rect.height, 0), 1)
+        )
+    }
+
+    private func drawInlineStroke(_ item: InlineAnnotationStroke, in ctx: inout GraphicsContext, size: CGSize) {
+        let p1 = CGPoint(x: item.start.x * size.width, y: item.start.y * size.height)
+        let p2 = CGPoint(x: item.end.x * size.width, y: item.end.y * size.height)
+        let rect = CGRect(x: min(p1.x, p2.x), y: min(p1.y, p2.y), width: abs(p2.x - p1.x), height: abs(p2.y - p1.y))
+        let color = Color(nsColor: item.color)
+
+        switch item.tool {
+        case .none:
+            break
+        case .rectangle:
+            ctx.stroke(Path(roundedRect: rect, cornerRadius: 4), with: .color(color), lineWidth: item.lineWidth)
+        case .ellipse:
+            ctx.stroke(Path(ellipseIn: rect), with: .color(color), lineWidth: item.lineWidth)
+        case .arrow:
+            var path = Path()
+            path.move(to: p1)
+            path.addLine(to: p2)
+            let angle = atan2(p2.y - p1.y, p2.x - p1.x)
+            let head: CGFloat = 14
+            path.move(to: p2)
+            path.addLine(to: CGPoint(x: p2.x - head * cos(angle - .pi / 6), y: p2.y - head * sin(angle - .pi / 6)))
+            path.move(to: p2)
+            path.addLine(to: CGPoint(x: p2.x - head * cos(angle + .pi / 6), y: p2.y - head * sin(angle + .pi / 6)))
+            ctx.stroke(path, with: .color(color), style: StrokeStyle(lineWidth: item.lineWidth, lineCap: .round))
+        case .pen:
+            guard item.points.count >= 2 else { return }
+            var path = Path()
+            path.move(to: CGPoint(x: item.points[0].x * size.width, y: item.points[0].y * size.height))
+            for pt in item.points.dropFirst() {
+                path.addLine(to: CGPoint(x: pt.x * size.width, y: pt.y * size.height))
+            }
+            ctx.stroke(path, with: .color(color), style: StrokeStyle(lineWidth: item.lineWidth, lineCap: .round, lineJoin: .round))
+        case .mosaic:
+            let block: CGFloat = 8
+            var y = rect.minY
+            var row = 0
+            while y < rect.maxY {
+                var x = rect.minX
+                var col = 0
+                while x < rect.maxX {
+                    let cell = CGRect(x: x, y: y, width: min(block, rect.maxX - x), height: min(block, rect.maxY - y))
+                    let shade = ((row + col) % 2 == 0) ? 0.22 : 0.42
+                    ctx.fill(Path(cell), with: .color(Color(white: shade).opacity(0.92)))
+                    x += block
+                    col += 1
+                }
+                y += block
+                row += 1
+            }
+        case .stepBadge:
+            let badgeRect = CGRect(x: p2.x - 13, y: p2.y - 13, width: 26, height: 26)
+            ctx.fill(Path(ellipseIn: badgeRect), with: .color(color))
+            ctx.draw(Text("\(item.stepNumber)").font(.system(size: 12.5, weight: .bold)).foregroundStyle(.white), at: p2)
+        }
+    }
+
     private var topHintCapsule: some View {
         HStack(spacing: 12) {
-            Label("拖拽框选 / 单击吸附窗口 · 选中后可一键标注、长截图、录屏或抠图", systemImage: "viewfinder")
+            Label("拖拽框选 / 单击吸附窗口 · 选中后可直接即时标注、自动打码、长截图或录屏", systemImage: "viewfinder")
             Button("复制色值 \(sampledHex)") {
                 NSPasteboard.general.clearContents()
                 NSPasteboard.general.setString(sampledHex, forType: .string)
@@ -536,72 +734,158 @@ private struct UnifiedCaptureOverlayView: View {
             height: rect.height
         )
 
-        return GlassEffectContainer(spacing: 6) {
-            HStack(spacing: 6) {
-                Button {
-                    if let cg = cropSnapshot(rect: rect) { onOutcome(.annotate(cg)) }
-                } label: {
-                    Label("标注美化", systemImage: "pencil.and.outline")
-                }
+        return VStack(spacing: 6) {
+            // Row 1: Inline On-Selection Annotation Strip
+            GlassEffectContainer(spacing: 5) {
+                HStack(spacing: 5) {
+                    ForEach(InlineCaptureTool.allCases) { tool in
+                        Button {
+                            inlineTool = tool
+                        } label: {
+                            Image(systemName: tool.icon)
+                                .frame(width: 20, height: 18)
+                        }
+                        .buttonStyle(.glass)
+                        .tint(inlineTool == tool ? .accentColor : nil)
+                        .help(tool.rawValue)
+                    }
 
-                Button {
-                    onOutcome(.scrollingCapture(appKitScreenRect))
-                } label: {
-                    Label("长截图", systemImage: "scroll.fill")
-                }
+                    Divider().frame(height: 14)
 
-                Button {
-                    onOutcome(.recordRegion(appKitScreenRect, false))
-                } label: {
-                    Label("录视频", systemImage: "record.circle")
-                }
+                    HStack(spacing: 4) {
+                        ForEach(quickColors, id: \.self) { nsColor in
+                            Button {
+                                inlineColor = nsColor
+                            } label: {
+                                Circle()
+                                    .fill(Color(nsColor: nsColor))
+                                    .frame(width: 13, height: 13)
+                                    .overlay(
+                                        Circle().stroke(Color.white, lineWidth: inlineColor == nsColor ? 2 : 0.6)
+                                    )
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
+                    .padding(.horizontal, 4)
 
-                Button {
-                    onOutcome(.recordRegion(appKitScreenRect, true))
-                } label: {
-                    Label("录 GIF", systemImage: "photo.stack")
-                }
+                    Button {
+                        runInlineAutoRedact(rect: rect)
+                    } label: {
+                        Label(isRedacting ? "识别中..." : "自动打码", systemImage: "shield.lefthalf.filled")
+                    }
+                    .buttonStyle(.glass)
+                    .disabled(isRedacting)
+                    .help("Vision OCR 自动识别手机号/邮箱/API Key 并打码")
 
-                Button {
-                    if let cg = cropSnapshot(rect: rect) { onOutcome(.ocr(cg)) }
-                } label: {
-                    Label("OCR", systemImage: "text.viewfinder")
+                    Button {
+                        _ = inlineStrokes.popLast()
+                    } label: {
+                        Image(systemName: "arrow.uturn.backward")
+                    }
+                    .buttonStyle(.glass)
+                    .disabled(inlineStrokes.isEmpty)
+                    .help("撤销上一笔即时标注")
                 }
-
-                Button {
-                    if let cg = cropSnapshot(rect: rect) { onOutcome(.removeBackground(cg)) }
-                } label: {
-                    Label("抠图", systemImage: "person.and.background.dotted")
-                }
-
-                Button {
-                    if let cg = cropSnapshot(rect: rect) { onOutcome(.pin(cg)) }
-                } label: {
-                    Label("贴图", systemImage: "pin.fill")
-                }
-
-                Button {
-                    if let cg = cropSnapshot(rect: rect) { onOutcome(.save(cg)) }
-                } label: {
-                    Image(systemName: "square.and.arrow.down")
-                }
-                .help("保存 PNG")
-
-                Button {
-                    if let cg = cropSnapshot(rect: rect) { onOutcome(.copy(cg)) }
-                } label: {
-                    Label("复制", systemImage: "checkmark")
-                }
-                .buttonStyle(.glassProminent)
-
-                Button {
-                    onOutcome(.cancelled)
-                } label: {
-                    Image(systemName: "xmark")
-                }
+                .controlSize(.small)
             }
-            .buttonStyle(.glass)
-            .controlSize(.small)
+
+            // Row 2: Main 1Capture Action Bar
+            GlassEffectContainer(spacing: 6) {
+                HStack(spacing: 6) {
+                    Button {
+                        if let cg = renderFinalSelection(rect: rect) { onOutcome(.annotate(cg)) }
+                    } label: {
+                        Label("美化工作台", systemImage: "sparkles.rectangle.stack")
+                    }
+
+                    Button {
+                        onOutcome(.scrollingCapture(appKitScreenRect))
+                    } label: {
+                        Label("长截图", systemImage: "scroll.fill")
+                    }
+
+                    Button {
+                        onOutcome(.recordRegion(appKitScreenRect, false))
+                    } label: {
+                        Label("录视频", systemImage: "record.circle")
+                    }
+
+                    Button {
+                        onOutcome(.recordRegion(appKitScreenRect, true))
+                    } label: {
+                        Label("录 GIF", systemImage: "photo.stack")
+                    }
+
+                    Button {
+                        if let cg = renderFinalSelection(rect: rect) { onOutcome(.ocr(cg)) }
+                    } label: {
+                        Label("OCR", systemImage: "text.viewfinder")
+                    }
+
+                    Button {
+                        if let cg = renderFinalSelection(rect: rect) { onOutcome(.removeBackground(cg)) }
+                    } label: {
+                        Label("抠图", systemImage: "person.and.background.dotted")
+                    }
+
+                    Button {
+                        if let cg = renderFinalSelection(rect: rect) { onOutcome(.pin(cg)) }
+                    } label: {
+                        Label("贴图", systemImage: "pin.fill")
+                    }
+
+                    Button {
+                        if let cg = renderFinalSelection(rect: rect) { onOutcome(.save(cg)) }
+                    } label: {
+                        Image(systemName: "square.and.arrow.down")
+                    }
+                    .help("保存 PNG")
+
+                    Button {
+                        if let cg = renderFinalSelection(rect: rect) { onOutcome(.copy(cg)) }
+                    } label: {
+                        Label("复制", systemImage: "checkmark")
+                    }
+                    .buttonStyle(.glassProminent)
+
+                    Button {
+                        onOutcome(.cancelled)
+                    } label: {
+                        Image(systemName: "xmark")
+                    }
+                }
+                .buttonStyle(.glass)
+                .controlSize(.small)
+            }
+        }
+    }
+
+    private func runInlineAutoRedact(rect: CGRect) {
+        guard let cropped = cropSnapshot(rect: rect) else { return }
+        isRedacting = true
+        Task { @MainActor in
+            let matches = await SensitiveInfoRedactor.detectSensitiveBoxes(in: cropped)
+            isRedacting = false
+            if matches.isEmpty {
+                inlineStatusHint = "未发现敏感信息"
+            } else {
+                for m in matches {
+                    let r = m.normalizedTopLeftRect
+                    inlineStrokes.append(
+                        InlineAnnotationStroke(
+                            tool: .mosaic,
+                            start: CGPoint(x: r.minX, y: r.minY),
+                            end: CGPoint(x: r.maxX, y: r.maxY),
+                            points: [],
+                            color: .black,
+                            lineWidth: 1,
+                            stepNumber: 0
+                        )
+                    )
+                }
+                inlineStatusHint = "已自动打码 \(matches.count) 处敏感信息"
+            }
         }
     }
 
@@ -635,6 +919,95 @@ private struct UnifiedCaptureOverlayView: View {
             height: rect.height * scaleFactor
         ).integral
         return snapshot.cropping(to: pixelRect)
+    }
+
+    private func renderFinalSelection(rect: CGRect) -> CGImage? {
+        guard let base = cropSnapshot(rect: rect) else { return nil }
+        guard !inlineStrokes.isEmpty else { return base }
+
+        let w = base.width
+        let h = base.height
+        guard let ctx = CGContext(
+            data: nil,
+            width: w,
+            height: h,
+            bitsPerComponent: 8,
+            bytesPerRow: 0,
+            space: CGColorSpaceCreateDeviceRGB(),
+            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+        ) else {
+            return base
+        }
+
+        ctx.draw(base, in: CGRect(x: 0, y: 0, width: w, height: h))
+        // Flip to top-left coordinates to match SwiftUI Canvas
+        ctx.translateBy(x: 0, y: CGFloat(h))
+        ctx.scaleBy(x: 1, y: -1)
+
+        let cw = CGFloat(w)
+        let ch = CGFloat(h)
+        for item in inlineStrokes {
+            let p1 = CGPoint(x: item.start.x * cw, y: item.start.y * ch)
+            let p2 = CGPoint(x: item.end.x * cw, y: item.end.y * ch)
+            let r = CGRect(x: min(p1.x, p2.x), y: min(p1.y, p2.y), width: abs(p2.x - p1.x), height: abs(p2.y - p1.y))
+            let lw = item.lineWidth * scaleFactor
+
+            ctx.setStrokeColor(item.color.cgColor)
+            ctx.setFillColor(item.color.cgColor)
+            ctx.setLineWidth(lw)
+            ctx.setLineCap(.round)
+            ctx.setLineJoin(.round)
+
+            switch item.tool {
+            case .none:
+                break
+            case .rectangle:
+                ctx.stroke(r)
+            case .ellipse:
+                ctx.strokeEllipse(in: r)
+            case .arrow:
+                ctx.move(to: p1)
+                ctx.addLine(to: p2)
+                let angle = atan2(p2.y - p1.y, p2.x - p1.x)
+                let head: CGFloat = 14 * scaleFactor
+                ctx.move(to: p2)
+                ctx.addLine(to: CGPoint(x: p2.x - head * cos(angle - .pi / 6), y: p2.y - head * sin(angle - .pi / 6)))
+                ctx.move(to: p2)
+                ctx.addLine(to: CGPoint(x: p2.x - head * cos(angle + .pi / 6), y: p2.y - head * sin(angle + .pi / 6)))
+                ctx.strokePath()
+            case .pen:
+                if item.points.count >= 2 {
+                    ctx.move(to: CGPoint(x: item.points[0].x * cw, y: item.points[0].y * ch))
+                    for pt in item.points.dropFirst() {
+                        ctx.addLine(to: CGPoint(x: pt.x * cw, y: pt.y * ch))
+                    }
+                    ctx.strokePath()
+                }
+            case .mosaic:
+                let block: CGFloat = max(8 * scaleFactor, 8)
+                var y = r.minY
+                var row = 0
+                while y < r.maxY {
+                    var x = r.minX
+                    var col = 0
+                    while x < r.maxX {
+                        let cell = CGRect(x: x, y: y, width: min(block, r.maxX - x), height: min(block, r.maxY - y))
+                        let shade: CGFloat = ((row + col) % 2 == 0) ? 0.22 : 0.42
+                        ctx.setFillColor(CGColor(gray: shade, alpha: 0.94))
+                        ctx.fill(cell)
+                        x += block
+                        col += 1
+                    }
+                    y += block
+                    row += 1
+                }
+            case .stepBadge:
+                let rad: CGFloat = 13 * scaleFactor
+                ctx.fillEllipse(in: CGRect(x: p2.x - rad, y: p2.y - rad, width: rad * 2, height: rad * 2))
+            }
+        }
+
+        return ctx.makeImage() ?? base
     }
 
     private func updateColorAndMagnifier(at point: CGPoint) {

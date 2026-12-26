@@ -93,13 +93,23 @@ public struct MenuBarHubView: View {
             }
             Button {
                 onDismissHub?()
+                CommandPaletteCoordinator.shared.toggle()
+            } label: {
+                Image(systemName: "magnifyingglass")
+            }
+            .buttonStyle(.glass)
+            .controlSize(.small)
+            .help("打开全局命令面板 (⌘⇧P)")
+
+            Button {
+                onDismissHub?()
                 onOpenWorkspace?(.settings)
             } label: {
                 Image(systemName: "slider.horizontal.3")
             }
             .buttonStyle(.glass)
             .controlSize(.small)
-            .help("模块开关、检查更新与默认文件关联接管")
+            .help("模块开关、快捷键录制与检查更新")
         }
     }
 

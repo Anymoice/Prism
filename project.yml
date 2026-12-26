@@ -12,8 +12,8 @@ settings:
   base:
     SWIFT_VERSION: "6.0"
     MACOSX_DEPLOYMENT_TARGET: "26.0"
-    MARKETING_VERSION: "0.3.0"
-    CURRENT_PROJECT_VERSION: "3"
+    MARKETING_VERSION: "0.4.0"
+    CURRENT_PROJECT_VERSION: "4"
     ENABLE_APP_SANDBOX: NO
     ENABLE_HARDENED_RUNTIME: YES
     ENABLE_USER_SCRIPT_SANDBOXING: NO
@@ -47,6 +47,8 @@ targets:
       - sdk: VideoToolbox.framework
       - sdk: Vision.framework
       - sdk: VisionKit.framework
+      - sdk: CoreImage.framework
+      - sdk: ServiceManagement.framework
       - sdk: PDFKit.framework
       - sdk: Quartz.framework
       - sdk: Charts.framework

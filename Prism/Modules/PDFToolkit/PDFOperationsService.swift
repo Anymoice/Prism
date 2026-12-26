@@ -1,8 +1,10 @@
 import AppKit
 import CoreGraphics
+import CoreText
 import Foundation
 import PDFKit
 import UniformTypeIdentifiers
+import Vision
 
 /// Essential offline native PDF operations powered by `PDFKit`, `CoreGraphics`, and `Vision`.
 public enum PDFOperationsService {
@@ -183,5 +185,126 @@ public enum PDFOperationsService {
             }
         }
         return collected.joined(separator: "\n\n")
+    }
+
+    // MARK: - Native Vector Ink Signature Stamping
+
+    @MainActor
+    public static func stampInkSignature(
+        strokes: [[CGPoint]],
+        padSize: CGSize,
+        color: NSColor,
+        onto page: PDFPage
+    ) {
+        guard !strokes.isEmpty, padSize.width > 1, padSize.height > 1 else { return }
+        let media = page.bounds(for: .mediaBox)
+        let targetW = min(media.width * 0.34, 210)
+        let targetH = targetW * (padSize.height / padSize.width)
+        let bounds = CGRect(
+            x: media.maxX - targetW - 44,
+            y: media.minY + 44,
+            width: targetW,
+            height: targetH
+        )
+
+        let annotation = PDFAnnotation(bounds: bounds, forType: .ink, withProperties: nil)
+        annotation.color = color
+        let border = PDFBorder()
+        border.lineWidth = 2.4
+        annotation.border = border
+
+        let sx = targetW / padSize.width
+        let sy = targetH / padSize.height
+
+        for pts in strokes where pts.count >= 2 {
+            let bezier = NSBezierPath()
+            // PDFAnnotation ink paths are relative to the annotation's bounds origin (bottom-left)
+            let p0 = NSPoint(x: pts[0].x * sx, y: (padSize.height - pts[0].y) * sy)
+            bezier.move(to: p0)
+            for pt in pts.dropFirst() {
+                bezier.line(to: NSPoint(x: pt.x * sx, y: (padSize.height - pt.y) * sy))
+            }
+            annotation.add(bezier)
+        }
+        page.addAnnotation(annotation)
+    }
+
+    // MARK: - Searchable Dual-Layer OCR PDF Export
+
+    /// Renders every page into a new PDF with an invisible selectable Vision OCR text layer
+    /// so scanned documents become 100% searchable in Preview, Spotlight, and Prism.
+    @MainActor
+    public static func exportSearchableOCRPDF(
+        document: PDFDocument,
+        outputURL: URL
+    ) async -> Int {
+        guard document.pageCount > 0 else { return 0 }
+        var firstBox = document.page(at: 0)?.bounds(for: .mediaBox) ?? CGRect(x: 0, y: 0, width: 612, height: 792)
+        guard let consumer = CGDataConsumer(url: outputURL as CFURL),
+              let pdfCtx = CGContext(consumer: consumer, mediaBox: &firstBox, nil) else {
+            return 0
+        }
+
+        var recognizedLineCount = 0
+        for idx in 0..<document.pageCount {
+            guard let page = document.page(at: idx) else { continue }
+            var box = page.bounds(for: .mediaBox)
+            let pageInfo = [kCGPDFContextMediaBox: NSValue(rect: box)] as CFDictionary
+            pdfCtx.beginPDFPage(pageInfo)
+
+            // 1. Draw original page artwork
+            page.draw(with: .mediaBox, to: pdfCtx)
+
+            // 2. Run local Vision OCR on rasterized page image to embed invisible selectable text
+            let thumb = page.thumbnail(of: NSSize(width: box.width * 2, height: box.height * 2), for: .mediaBox)
+            if let cg = thumb.cgImage(forProposedRect: nil, context: nil, hints: nil) {
+                let observations = await recognizeLinesWithBoxes(cgImage: cg)
+                pdfCtx.saveGState()
+                pdfCtx.setTextDrawingMode(.invisible)
+                for (text, normBox) in observations {
+                    let rect = CGRect(
+                        x: normBox.origin.x * box.width,
+                        y: normBox.origin.y * box.height,
+                        width: max(normBox.width * box.width, 1),
+                        height: max(normBox.height * box.height, 8)
+                    )
+                    let fontSize = max(rect.height * 0.82, 6)
+                    let font = CTFontCreateWithName("Helvetica" as CFString, fontSize, nil)
+                    let attrs: [NSAttributedString.Key: Any] = [
+                        NSAttributedString.Key(kCTFontAttributeName as String): font
+                    ]
+                    let attrStr = NSAttributedString(string: text, attributes: attrs)
+                    let line = CTLineCreateWithAttributedString(attrStr)
+                    pdfCtx.textPosition = CGPoint(x: rect.minX, y: rect.minY)
+                    CTLineDraw(line, pdfCtx)
+                    recognizedLineCount += 1
+                }
+                pdfCtx.restoreGState()
+            }
+
+            pdfCtx.endPDFPage()
+        }
+        pdfCtx.closePDF()
+        return recognizedLineCount
+    }
+
+    private static func recognizeLinesWithBoxes(cgImage: CGImage) async -> [(String, CGRect)] {
+        await Task.detached(priority: .userInitiated) {
+            let req = VNRecognizeTextRequest()
+            req.recognitionLevel = .accurate
+            req.usesLanguageCorrection = true
+            req.recognitionLanguages = ["zh-Hans", "en-US"]
+
+            let handler = VNImageRequestHandler(cgImage: cgImage, options: [:])
+            do {
+                try handler.perform([req])
+            } catch {
+                return []
+            }
+            return (req.results ?? []).compactMap { obs in
+                guard let str = obs.topCandidates(1).first?.string, !str.isEmpty else { return nil }
+                return (str, obs.boundingBox)
+            }
+        }.value
     }
 }

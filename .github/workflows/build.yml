@@ -150,13 +150,13 @@ jobs:
         run: |
           TAG_NAME="${GITHUB_REF_NAME}"
           if [[ "$TAG_NAME" != v* ]]; then
-            TAG_NAME="v0.3.0"
+            TAG_NAME="v0.4.0"
           fi
           if gh release view "$TAG_NAME" >/dev/null 2>&1; then
             gh release upload "$TAG_NAME" Prism.dmg Prism-macOS.zip --clobber
           else
             gh release create "$TAG_NAME" Prism.dmg Prism-macOS.zip \
-              --title "Prism ${TAG_NAME} — TCC Permission Fix, Monochrome Light/Dark Icon & In-App Updater" \
-              --notes "Prism ${TAG_NAME}（macOS 26.0+ 原生 Liquid Glass 全能效率套件）：1) 修复已授权后依然反复弹出屏幕录制授权框的 macOS TCC 缓存 Bug，新增一键重置旧签名缓存并重启；2) 全新黑白极简棱镜图标，自动适配浅色/深色外观；3) 设置页新增 GitHub Releases 自动检查更新与一键下载挂载 Prism.dmg。"
+              --title "Prism ${TAG_NAME} — Inline Capture Annotation, Auto-Redact, Command Palette, Paste Stack, Auto-Zoom & PDF Pro" \
+              --notes "Prism ${TAG_NAME}（macOS 26.0+ 原生 Liquid Glass 全能效率套件）：1) 选区直接即时标注（箭头/矩形/椭圆/画笔/马赛克/序号）、选区拖拽微调、Vision OCR 敏感信息一键自动打码、美化工作台图层选择与移动；2) 全局 Liquid Glass 命令面板 (⌘⇧P)、可视化快捷键录制与冲突检测、SMAppService 开机自启与窗口位置记忆；3) 剪贴板 FIFO 粘贴队列 (⌥⇧V)、多选合并粘贴与 9 项智能文本变换（JSON/Base64/URL/去换行/提取链接）；4) 录屏点击自动平滑缩放 (Auto-Zoom) MP4 导出与 3 秒消隐激光笔模式；5) PDF 智能暗黑阅读、触控板矢量手写签名板与双层可搜索 OCR PDF 导出。"
           fi
 

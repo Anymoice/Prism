@@ -1,0 +1,365 @@
+import AppKit
+import SwiftUI
+
+/// Spotlight-like Global Liquid Glass Command Palette (`⌘⇧P`) providing instant keyboard-driven
+/// access to every feature across all 7 Prism native modules.
+@MainActor
+public final class CommandPaletteCoordinator {
+    public static let shared = CommandPaletteCoordinator()
+
+    public var onOpenWorkspaceSection: ((PrismWorkspaceSection) -> Void)?
+
+    private var panel: CommandPaletteKeyPanel?
+
+    private init() {}
+
+    public func toggle() {
+        if let panel, panel.isVisible {
+            panel.orderOut(nil)
+            return
+        }
+
+        let screen = NSScreen.main?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
+        let size = NSSize(width: 620, height: 420)
+        let rect = NSRect(
+            x: screen.midX - size.width / 2,
+            y: screen.midY - size.height / 2 + 80,
+            width: size.width,
+            height: size.height
+        )
+
+        let commands = buildCommands()
+        let rootView = CommandPaletteView(
+            commands: commands,
+            onExecute: { [weak self] cmd in
+                self?.panel?.orderOut(nil)
+                cmd.action()
+            },
+            onClose: { [weak self] in
+                self?.panel?.orderOut(nil)
+            }
+        )
+
+        if let panel {
+            panel.setFrame(rect, display: true)
+            panel.updateContent { rootView }
+            panel.makeKeyAndOrderFront(nil)
+            NSApp.activate(ignoringOtherApps: true)
+        } else {
+            let newPanel = CommandPaletteKeyPanel(
+                contentRect: rect,
+                cornerRadius: 22,
+                glassStyle: .regular,
+                activatesApp: true,
+                level: .statusBar
+            ) {
+                rootView
+            }
+            panel = newPanel
+            newPanel.makeKeyAndOrderFront(nil)
+            NSApp.activate(ignoringOtherApps: true)
+        }
+    }
+
+    private func buildCommands() -> [PrismCommandItem] {
+        let hotkeys = GlobalHotKeyCenter.shared
+        return [
+            PrismCommandItem(
+                title: "全能区域截图 / 实时标注 / 长截图 / 录屏",
+                subtitle: "截图与贴图",
+                icon: "crop",
+                shortcut: hotkeys.binding(for: .captureArea).displayString,
+                keywords: "screenshot capture area annotate"
+            ) {
+                ScreenshotCoordinator.shared.startCapture(mode: .interactiveArea)
+            },
+            PrismCommandItem(
+                title: "窗口吸附截图",
+                subtitle: "截图与贴图",
+                icon: "macwindow",
+                shortcut: hotkeys.binding(for: .captureWindow).displayString,
+                keywords: "window capture snap"
+            ) {
+                ScreenshotCoordinator.shared.startCapture(mode: .interactiveWindow)
+            },
+            PrismCommandItem(
+                title: "框选离线 OCR 识字与二维码",
+                subtitle: "截图与贴图",
+                icon: "text.viewfinder",
+                shortcut: hotkeys.binding(for: .captureOCR).displayString,
+                keywords: "ocr text vision qr"
+            ) {
+                ScreenshotCoordinator.shared.startCapture(mode: .interactiveOCR)
+            },
+            PrismCommandItem(
+                title: "将剪贴板图片置顶贴图到桌面",
+                subtitle: "截图与贴图",
+                icon: "pin.fill",
+                shortcut: nil,
+                keywords: "pin clipboard image float"
+            ) {
+                PinnedImageManager.shared.pinCurrentClipboardImage()
+            },
+            PrismCommandItem(
+                title: ScreenRecorderEngine.shared.isRecording ? "停止当前高清录屏" : "开始全屏高清录屏 (MP4 / GIF)",
+                subtitle: "高清录屏",
+                icon: ScreenRecorderEngine.shared.isRecording ? "stop.circle.fill" : "record.circle",
+                shortcut: hotkeys.binding(for: .toggleRecorder).displayString,
+                keywords: "record screen video mp4 gif"
+            ) {
+                ScreenRecorderEngine.shared.toggleRecording()
+            },
+            PrismCommandItem(
+                title: "打开剪贴板历史中心",
+                subtitle: "剪贴板",
+                icon: "doc.on.clipboard",
+                shortcut: hotkeys.binding(for: .toggleClipboard).displayString,
+                keywords: "clipboard history paste"
+            ) {
+                ClipboardService.shared.toggleQuickPanel()
+            },
+            PrismCommandItem(
+                title: "粘贴剪贴板队列下一条 (Paste Stack)",
+                subtitle: "剪贴板",
+                icon: "text.line.first.and.arrowtriangle.forward",
+                shortcut: hotkeys.binding(for: .pasteNextInStack).displayString,
+                keywords: "paste stack queue next"
+            ) {
+                ClipboardService.shared.pasteNextFromStack()
+            },
+            PrismCommandItem(
+                title: "打开免解压压缩包浏览器",
+                subtitle: "解压缩",
+                icon: "doc.zipper",
+                shortcut: nil,
+                keywords: "archive zip rar 7z extract"
+            ) {
+                ArchiveCoordinator.shared.openBrowserWindow()
+            },
+            PrismCommandItem(
+                title: "打开极速 HDR 看图器",
+                subtitle: "看图工具",
+                icon: "photo.on.rectangle.angled",
+                shortcut: nil,
+                keywords: "image viewer hdr live text"
+            ) {
+                ImageViewerCoordinator.shared.openImage()
+            },
+            PrismCommandItem(
+                title: "打开原生 PDF 阅读与工具箱",
+                subtitle: "PDF 工具箱",
+                icon: "doc.richtext",
+                shortcut: nil,
+                keywords: "pdf reader merge split compress sign ocr"
+            ) {
+                PDFToolkitCoordinator.shared.openDocument()
+            },
+            PrismCommandItem(
+                title: "立即进入护眼休息模式 (20-20-20)",
+                subtitle: "屏幕时间与护眼",
+                icon: "eye",
+                shortcut: hotkeys.binding(for: .triggerBreak).displayString,
+                keywords: "wellness break eye rest"
+            ) {
+                WellnessCoordinator.shared.triggerBreakNow(kind: .micro)
+            },
+            PrismCommandItem(
+                title: "查看今日屏幕使用时间统计",
+                subtitle: "屏幕时间与护眼",
+                icon: "chart.bar.xaxis",
+                shortcut: nil,
+                keywords: "screen time stats dashboard"
+            ) {
+                self.onOpenWorkspaceSection?(.wellness)
+            },
+            PrismCommandItem(
+                title: "检查 Prism 软件包更新",
+                subtitle: "系统设置",
+                icon: "arrow.triangle.2.circlepath",
+                shortcut: nil,
+                keywords: "update github release dmg"
+            ) {
+                self.onOpenWorkspaceSection?(.settings)
+                Task { await GitHubUpdateChecker.shared.checkForUpdates(userInitiated: true) }
+            },
+            PrismCommandItem(
+                title: "打开默认文件关联与权限引导",
+                subtitle: "系统设置",
+                icon: "checkmark.seal",
+                shortcut: nil,
+                keywords: "takeover permissions tcc settings"
+            ) {
+                self.onOpenWorkspaceSection?(.takeover)
+            }
+        ]
+    }
+}
+
+private final class CommandPaletteKeyPanel: LiquidGlassPanel {
+    override var canBecomeKey: Bool { true }
+    override var canBecomeMain: Bool { false }
+}
+
+private struct PrismCommandItem: Identifiable {
+    let id = UUID()
+    let title: String
+    let subtitle: String
+    let icon: String
+    let shortcut: String?
+    let keywords: String
+    let action: @MainActor () -> Void
+}
+
+private struct CommandPaletteView: View {
+    let commands: [PrismCommandItem]
+    let onExecute: (PrismCommandItem) -> Void
+    let onClose: () -> Void
+
+    @State private var query: String = ""
+    @State private var selectedIndex: Int = 0
+    @FocusState private var isFocused: Bool
+
+    private var filtered: [PrismCommandItem] {
+        let q = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !q.isEmpty else { return commands }
+        return commands.filter { cmd in
+            cmd.title.localizedCaseInsensitiveContains(q) ||
+            cmd.subtitle.localizedCaseInsensitiveContains(q) ||
+            cmd.keywords.localizedCaseInsensitiveContains(q)
+        }
+    }
+
+    var body: some View {
+        VStack(spacing: 0) {
+            HStack(spacing: 10) {
+                Image(systemName: "magnifyingglass")
+                    .font(.title3.weight(.semibold))
+                    .foregroundStyle(.blue)
+
+                TextField("输入 Prism 命令、模块名或快捷键动作...", text: $query)
+                    .textFieldStyle(.plain)
+                    .font(.system(size: 16))
+                    .focused($isFocused)
+
+                Text("⌘⇧P")
+                    .font(.caption.monospaced())
+                    .padding(.horizontal, 7)
+                    .padding(.vertical, 3)
+                    .background(RoundedRectangle(cornerRadius: 6).fill(.primary.opacity(0.08)))
+                    .foregroundStyle(.secondary)
+            }
+            .padding(.horizontal, 16)
+            .padding(.vertical, 14)
+
+            Divider().opacity(0.35)
+
+            ScrollViewReader { proxy in
+                ScrollView {
+                    LazyVStack(spacing: 4) {
+                        ForEach(Array(filtered.enumerated()), id: \.element.id) { idx, cmd in
+                            let isSel = (idx == selectedIndex)
+                            Button {
+                                onExecute(cmd)
+                            } label: {
+                                HStack(spacing: 12) {
+                                    Image(systemName: cmd.icon)
+                                        .font(.system(size: 15, weight: .semibold))
+                                        .frame(width: 26, height: 26)
+                                        .foregroundStyle(isSel ? .white : .blue)
+                                        .background(
+                                            RoundedRectangle(cornerRadius: 7, style: .continuous)
+                                                .fill(isSel ? Color.white.opacity(0.22) : Color.blue.opacity(0.12))
+                                        )
+
+                                    VStack(alignment: .leading, spacing: 2) {
+                                        Text(cmd.title)
+                                            .font(.system(size: 13.5, weight: .medium))
+                                            .foregroundStyle(isSel ? .white : .primary)
+                                        Text(cmd.subtitle)
+                                            .font(.caption2)
+                                            .foregroundStyle(isSel ? .white.opacity(0.8) : .secondary)
+                                    }
+
+                                    Spacer()
+
+                                    if let sc = cmd.shortcut {
+                                        Text(sc)
+                                            .font(.system(size: 11, weight: .semibold, design: .monospaced))
+                                            .padding(.horizontal, 7)
+                                            .padding(.vertical, 3)
+                                            .background(
+                                                RoundedRectangle(cornerRadius: 6)
+                                                    .fill(isSel ? Color.white.opacity(0.2) : Color.primary.opacity(0.08))
+                                            )
+                                            .foregroundStyle(isSel ? .white : .secondary)
+                                    }
+                                }
+                                .padding(.horizontal, 12)
+                                .padding(.vertical, 8)
+                                .background(
+                                    RoundedRectangle(cornerRadius: 11, style: .continuous)
+                                        .fill(isSel ? Color.accentColor : Color.clear)
+                                )
+                                .contentShape(Rectangle())
+                            }
+                            .buttonStyle(.plain)
+                            .id(cmd.id)
+                            .onHover { hovering in
+                                if hovering { selectedIndex = idx }
+                            }
+                        }
+                    }
+                    .padding(10)
+                }
+                .onChange(of: selectedIndex) { _, newIdx in
+                    if newIdx >= 0 && newIdx < filtered.count {
+                        proxy.scrollTo(filtered[newIdx].id, anchor: .center)
+                    }
+                }
+            }
+
+            Divider().opacity(0.35)
+
+            HStack(spacing: 14) {
+                Label("↑↓ 选择", systemImage: "arrow.up.arrow.down")
+                Label("↩ 执行", systemImage: "return")
+                Label("Esc 关闭", systemImage: "escape")
+                Spacer()
+                Text("共 \(filtered.count) 项命令")
+            }
+            .font(.caption2)
+            .foregroundStyle(.secondary)
+            .padding(.horizontal, 16)
+            .padding(.vertical, 8)
+        }
+        .onAppear {
+            isFocused = true
+            selectedIndex = 0
+        }
+        .onChange(of: query) { _, _ in
+            selectedIndex = 0
+        }
+        .onKeyPress(.downArrow) {
+            if !filtered.isEmpty {
+                selectedIndex = (selectedIndex + 1) % filtered.count
+            }
+            return .handled
+        }
+        .onKeyPress(.upArrow) {
+            if !filtered.isEmpty {
+                selectedIndex = (selectedIndex - 1 + filtered.count) % filtered.count
+            }
+            return .handled
+        }
+        .onKeyPress(.return) {
+            if selectedIndex >= 0 && selectedIndex < filtered.count {
+                onExecute(filtered[selectedIndex])
+            }
+            return .handled
+        }
+        .onKeyPress(.escape) {
+            onClose()
+            return .handled
+        }
+    }
+}

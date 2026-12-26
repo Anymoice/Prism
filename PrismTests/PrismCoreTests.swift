@@ -118,4 +118,67 @@ final class PrismCoreTests: XCTestCase {
         XCTAssertFalse(GitHubUpdateChecker.isVersion("v0.3.0", newerThan: "0.3.0"))
         XCTAssertFalse(GitHubUpdateChecker.isVersion("0.2.9", newerThan: "0.3.0"))
     }
+
+    func testSensitiveInfoRedactorRegexRules() {
+        let sample = "Contact alice@example.com or 13812345678, key=sk-abcdef1234567890abcd, ip=192.168.1.42"
+        let detected = SensitiveInfoRedactor.detectSensitiveKinds(in: sample)
+        let kinds = Set(detected.map(\.kind))
+        XCTAssertTrue(kinds.contains("Email"))
+        XCTAssertTrue(kinds.contains("Phone"))
+        XCTAssertTrue(kinds.contains("API Key"))
+        XCTAssertTrue(kinds.contains("IPv4"))
+    }
+
+    func testClipboardSmartTextTransformers() {
+        let compact = "{\"b\":2,\"a\":1}"
+        let pretty = ClipboardTextTransformer.apply(.formatJSON, to: compact)
+        XCTAssertNotNil(pretty)
+        XCTAssertTrue(pretty?.contains("\n") == true)
+
+        let minified = ClipboardTextTransformer.apply(.minifyJSON, to: pretty ?? "")
+        XCTAssertEqual(minified?.contains("\n"), false)
+
+        let b64 = ClipboardTextTransformer.apply(.base64Encode, to: "Prism")
+        XCTAssertEqual(b64, "UHJpc20=")
+        XCTAssertEqual(ClipboardTextTransformer.apply(.base64Decode, to: b64 ?? ""), "Prism")
+
+        let stripped = ClipboardTextTransformer.apply(.stripNewlines, to: "line1\n  line2\r\nline3")
+        XCTAssertEqual(stripped, "line1 line2 line3")
+    }
+
+    func testHotKeyConflictDetection() {
+        let dup = HotKeyBinding(keyCode: 0, modifiers: 2048)
+        let map: [GlobalHotKeyCenter.Action: HotKeyBinding] = [
+            .captureArea: dup,
+            .captureOCR: dup,
+            .commandPalette: HotKeyBinding(keyCode: 35, modifiers: 768)
+        ]
+        let conflicts = GlobalHotKeyCenter.detectDuplicateBindings(in: map)
+        XCTAssertTrue(conflicts.contains(.captureArea))
+        XCTAssertTrue(conflicts.contains(.captureOCR))
+        XCTAssertFalse(conflicts.contains(.commandPalette))
+    }
+
+    func testClipboardPasteStackFIFO() {
+        let memDB = PrismDatabase.makeInMemoryForTesting()
+        let service = ClipboardService(database: memDB)
+        let e1 = ClipboardEntry(
+            id: "1", kind: .text, textContent: "First", rtfPath: nil,
+            previewTitle: "First", mediaPath: nil, contentHash: "h1",
+            sourceBundleID: nil, sourceAppName: nil, isPinned: false, createdAt: Date()
+        )
+        let e2 = ClipboardEntry(
+            id: "2", kind: .text, textContent: "Second", rtfPath: nil,
+            previewTitle: "Second", mediaPath: nil, contentHash: "h2",
+            sourceBundleID: nil, sourceAppName: nil, isPinned: false, createdAt: Date()
+        )
+        service.enqueueToPasteStack(e1)
+        service.enqueueToPasteStack(e2)
+        XCTAssertEqual(service.pasteStack.count, 2)
+        XCTAssertEqual(service.pasteStack.first?.id, "1")
+        service.removeFromPasteStack(at: 0)
+        XCTAssertEqual(service.pasteStack.first?.id, "2")
+        service.clearPasteStack()
+        XCTAssertTrue(service.pasteStack.isEmpty)
+    }
 }

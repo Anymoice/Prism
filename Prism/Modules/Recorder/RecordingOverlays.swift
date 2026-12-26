@@ -79,44 +79,71 @@ public final class MouseVisualFeedbackState {
     public var showHalo: Bool = false
 }
 
+public struct RecordedClickEvent: Sendable {
+    public let timestamp: TimeInterval
+    public let normalizedPoint: CGPoint
+
+    public init(timestamp: TimeInterval, normalizedPoint: CGPoint) {
+        self.timestamp = timestamp
+        self.normalizedPoint = normalizedPoint
+    }
+}
+
 @MainActor
 public final class MouseClickFeedbackOverlay {
     private var panel: NSPanel?
     private let state = MouseVisualFeedbackState()
     private var clickMonitor: Any?
     private var moveMonitor: Any?
+    private var startTime: Date?
+    private var activeCropRect: CGRect?
+    private var screenBounds: CGRect = .zero
+    public private(set) var recordedClicks: [RecordedClickEvent] = []
 
-    public func start(showClicks: Bool, showHalo: Bool) {
+    public func start(showClicks: Bool, showHalo: Bool, cropRect: CGRect? = nil) {
         stop()
-        guard showClicks || showHalo else { return }
         guard let screen = NSScreen.main ?? NSScreen.screens.first else { return }
 
+        self.startTime = Date()
+        self.activeCropRect = cropRect
+        self.screenBounds = screen.frame
+        self.recordedClicks = []
         state.showHalo = showHalo
 
-        let win = NSPanel(
-            contentRect: screen.frame,
-            styleMask: [.borderless, .nonactivatingPanel],
-            backing: .buffered,
-            defer: false
-        )
-        win.isOpaque = false
-        win.backgroundColor = .clear
-        win.level = .screenSaver
-        win.ignoresMouseEvents = true
-        win.hasShadow = false
-        win.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
-        win.contentView = NSHostingView(rootView: MouseFeedbackCanvasView(state: state, screenHeight: screen.frame.height))
-        panel = win
-        win.orderFrontRegardless()
+        if showClicks || showHalo {
+            let win = NSPanel(
+                contentRect: screen.frame,
+                styleMask: [.borderless, .nonactivatingPanel],
+                backing: .buffered,
+                defer: false
+            )
+            win.isOpaque = false
+            win.backgroundColor = .clear
+            win.level = .screenSaver
+            win.ignoresMouseEvents = true
+            win.hasShadow = false
+            win.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
+            win.contentView = NSHostingView(rootView: MouseFeedbackCanvasView(state: state, screenHeight: screen.frame.height))
+            panel = win
+            win.orderFrontRegardless()
+        }
 
-        if showClicks {
-            clickMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown]) { [weak self] event in
-                Task { @MainActor in
-                    guard let self else { return }
-                    let loc = NSEvent.mouseLocation
-                    let localPt = CGPoint(x: loc.x - screen.frame.origin.x, y: screen.frame.maxY - loc.y)
+        // Always monitor clicks during recording for Auto-Zoom timeline even if visual ripples are disabled
+        clickMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown]) { [weak self] event in
+            Task { @MainActor in
+                guard let self else { return }
+                let loc = NSEvent.mouseLocation
+                let localPt = CGPoint(x: loc.x - screen.frame.origin.x, y: screen.frame.maxY - loc.y)
+                if showClicks {
                     let color: Color = (event.type == .rightMouseDown) ? .orange : .cyan
                     self.spawnRipple(at: localPt, color: color)
+                }
+                if let t0 = self.startTime {
+                    let refRect = self.activeCropRect ?? CGRect(origin: .zero, size: screen.frame.size)
+                    let nx = min(max((localPt.x - refRect.origin.x) / max(refRect.width, 1), 0), 1)
+                    let ny = min(max((localPt.y - refRect.origin.y) / max(refRect.height, 1), 0), 1)
+                    let ts = Date().timeIntervalSince(t0)
+                    self.recordedClicks.append(RecordedClickEvent(timestamp: ts, normalizedPoint: CGPoint(x: nx, y: ny)))
                 }
             }
         }
@@ -147,12 +174,19 @@ public final class MouseClickFeedbackOverlay {
         }
     }
 
+    public func stopAndReturnClicks() -> [RecordedClickEvent] {
+        let captured = recordedClicks
+        stop()
+        return captured
+    }
+
     public func stop() {
         if let clickMonitor { NSEvent.removeMonitor(clickMonitor); self.clickMonitor = nil }
         if let moveMonitor { NSEvent.removeMonitor(moveMonitor); self.moveMonitor = nil }
         panel?.close()
         panel = nil
         state.ripples.removeAll()
+        startTime = nil
     }
 }
 
@@ -180,7 +214,7 @@ private struct MouseFeedbackCanvasView: View {
     }
 }
 
-// MARK: - 3. Live Video Annotation Drawing Overlay (Draw Directly on Screen While Recording!)
+// MARK: - 3. Live Video Annotation Drawing Overlay (Persistent Pen + 3-Second Ephemeral Laser Mode)
 
 @MainActor
 @Observable
@@ -190,11 +224,28 @@ public final class LiveVideoAnnotationStore {
         public var points: [CGPoint]
         public var color: Color
         public var lineWidth: CGFloat
+        public var opacity: Double = 1.0
     }
 
     public var strokes: [Stroke] = []
     public var activeColor: Color = .red
     public var lineWidth: CGFloat = 5
+
+    public func appendStroke(_ stroke: Stroke, laserFade: Bool) {
+        strokes.append(stroke)
+        guard laserFade else { return }
+        let id = stroke.id
+        Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .milliseconds(1600))
+            for step in 1...14 {
+                try? await Task.sleep(for: .milliseconds(100))
+                if let idx = self?.strokes.firstIndex(where: { $0.id == id }) {
+                    self?.strokes[idx].opacity = max(1.0 - Double(step) / 14.0, 0)
+                }
+            }
+            self?.strokes.removeAll { $0.id == id }
+        }
+    }
 }
 
 @MainActor
@@ -262,7 +313,7 @@ private struct LiveDrawingCanvasView: View {
                 }
                 ctx.stroke(
                     path,
-                    with: .color(stroke.color),
+                    with: .color(stroke.color.opacity(stroke.opacity)),
                     style: StrokeStyle(lineWidth: stroke.lineWidth, lineCap: .round, lineJoin: .round)
                 )
             }
@@ -283,7 +334,7 @@ private struct LiveDrawingCanvasView: View {
                 }
                 .onEnded { _ in
                     if let finalized = currentStroke {
-                        store.strokes.append(finalized)
+                        store.appendStroke(finalized, laserFade: PrismSettings.shared.liveDrawingLaserMode)
                     }
                     currentStroke = nil
                 }
@@ -302,14 +353,15 @@ public final class RecordingTrimStudioCoordinator {
 
     private init() {}
 
-    public func openStudio(for videoURL: URL) {
-        let view = RecordingTrimStudioView(videoURL: videoURL)
+    public func openStudio(for videoURL: URL, clickEvents: [RecordedClickEvent] = []) {
+        let view = RecordingTrimStudioView(videoURL: videoURL, clickEvents: clickEvents)
         let vc = NSHostingController(rootView: view)
         let win = NSWindow(contentViewController: vc)
-        win.title = "Prism 录屏剪辑与 GIF 导出 — \(videoURL.lastPathComponent)"
+        win.title = "Prism 录屏剪辑、Auto-Zoom 与 GIF 导出 — \(videoURL.lastPathComponent)"
         win.styleMask = [.titled, .closable, .resizable, .miniaturizable, .fullSizeContentView]
-        win.setContentSize(NSSize(width: 900, height: 620))
+        win.setContentSize(NSSize(width: 920, height: 640))
         win.center()
+        win.setFrameAutosaveName("PrismRecordingTrimStudioWindow")
         openWindows.append(win)
         DockPolicyCoordinator.shared.registerRegularWindow(win)
     }
@@ -317,18 +369,23 @@ public final class RecordingTrimStudioCoordinator {
 
 private struct RecordingTrimStudioView: View {
     let videoURL: URL
+    let clickEvents: [RecordedClickEvent]
 
     @State private var player: AVPlayer
     @State private var totalSeconds: Double = 10
     @State private var trimStart: Double = 0
     @State private var trimEnd: Double = 10
     @State private var gifFPS: Double = 12
+    @State private var enableAutoZoom: Bool
+    @State private var zoomScale: Double = PrismSettings.shared.autoZoomScale
     @State private var isExporting: Bool = false
     @State private var statusMessage: String?
 
-    init(videoURL: URL) {
+    init(videoURL: URL, clickEvents: [RecordedClickEvent]) {
         self.videoURL = videoURL
+        self.clickEvents = clickEvents
         _player = State(initialValue: AVPlayer(url: videoURL))
+        _enableAutoZoom = State(initialValue: PrismSettings.shared.enableAutoZoomOnRecordingClick && !clickEvents.isEmpty)
     }
 
     var body: some View {
@@ -350,8 +407,26 @@ private struct RecordingTrimStudioView: View {
                     VStack(alignment: .leading, spacing: 2) {
                         Text("GIF 帧率: \(Int(gifFPS)) FPS").font(.caption.monospacedDigit())
                         Slider(value: $gifFPS, in: 8...24, step: 2)
-                            .frame(width: 120)
+                            .frame(width: 110)
                     }
+                }
+
+                HStack(spacing: 14) {
+                    Toggle("点击自动平滑缩放 (已记录 \(clickEvents.count) 次点击)", isOn: $enableAutoZoom)
+                        .font(.caption.weight(.medium))
+                        .disabled(clickEvents.isEmpty)
+
+                    if enableAutoZoom {
+                        HStack(spacing: 6) {
+                            Text("倍率 \(String(format: "%.2fx", zoomScale))")
+                                .font(.caption.monospacedDigit())
+                                .foregroundStyle(.secondary)
+                            Slider(value: $zoomScale, in: 1.25...2.2, step: 0.05)
+                                .frame(width: 110)
+                        }
+                    }
+
+                    Spacer()
                 }
 
                 HStack(spacing: 10) {
@@ -378,7 +453,7 @@ private struct RecordingTrimStudioView: View {
                     .buttonStyle(.glass)
                     .disabled(isExporting)
 
-                    Button("导出裁剪后 MP4") {
+                    Button(enableAutoZoom ? "导出 Auto-Zoom MP4" : "导出裁剪后 MP4") {
                         exportTrimmedMP4()
                     }
                     .buttonStyle(.glassProminent)
@@ -402,24 +477,47 @@ private struct RecordingTrimStudioView: View {
     private func exportTrimmedMP4() {
         let save = NSSavePanel()
         save.allowedContentTypes = [.mpeg4Movie]
-        save.nameFieldStringValue = "\(videoURL.deletingPathExtension().lastPathComponent)-Trimmed.mp4"
+        let suffix = enableAutoZoom ? "-AutoZoom.mp4" : "-Trimmed.mp4"
+        save.nameFieldStringValue = "\(videoURL.deletingPathExtension().lastPathComponent)\(suffix)"
         guard save.runModal() == .OK, let outURL = save.url else { return }
 
         isExporting = true
-        statusMessage = "正在硬件无损裁剪导出 MP4..."
+        statusMessage = enableAutoZoom ? "正在渲染点击平滑缩放 (Auto-Zoom) MP4..." : "正在硬件无损裁剪导出 MP4..."
         let start = CMTime(seconds: trimStart, preferredTimescale: 600)
         let end = CMTime(seconds: trimEnd, preferredTimescale: 600)
         let range = CMTimeRange(start: start, end: end)
+        let useZoom = enableAutoZoom && !clickEvents.isEmpty
+        let scaleFactor = CGFloat(zoomScale)
+        let clicks = clickEvents
+        let tStart = trimStart
+        let tEnd = trimEnd
 
         Task { @MainActor in
             defer { isExporting = false }
             try? FileManager.default.removeItem(at: outURL)
             let asset = AVURLAsset(url: videoURL)
-            guard let session = AVAssetExportSession(asset: asset, presetName: AVAssetExportPresetPassthrough) else {
+
+            let preset = useZoom ? AVAssetExportPresetHighestQuality : AVAssetExportPresetPassthrough
+            guard let session = AVAssetExportSession(asset: asset, presetName: preset) else {
                 statusMessage = "无法创建导出会话"
                 return
             }
             session.timeRange = range
+
+            if useZoom, let videoTrack = try? await asset.loadTracks(withMediaType: .video).first {
+                let naturalSize = (try? await videoTrack.load(.naturalSize)) ?? CGSize(width: 1920, height: 1080)
+                let composition = buildAutoZoomVideoComposition(
+                    track: videoTrack,
+                    naturalSize: naturalSize,
+                    duration: end,
+                    trimStart: tStart,
+                    trimEnd: tEnd,
+                    clicks: clicks,
+                    zoomScale: scaleFactor
+                )
+                session.videoComposition = composition
+            }
+
             do {
                 try await session.export(to: outURL, as: .mp4)
                 statusMessage = "已导出 \(outURL.lastPathComponent)"
@@ -428,6 +526,82 @@ private struct RecordingTrimStudioView: View {
                 statusMessage = "导出失败：\(error.localizedDescription)"
             }
         }
+    }
+
+    private func buildAutoZoomVideoComposition(
+        track: AVAssetTrack,
+        naturalSize: CGSize,
+        duration: CMTime,
+        trimStart: Double,
+        trimEnd: Double,
+        clicks: [RecordedClickEvent],
+        zoomScale: CGFloat
+    ) -> AVMutableVideoComposition {
+        let videoComp = AVMutableVideoComposition()
+        videoComp.renderSize = naturalSize
+        videoComp.frameDuration = CMTime(value: 1, timescale: 60)
+
+        let instruction = AVMutableVideoCompositionInstruction()
+        instruction.timeRange = CMTimeRange(start: .zero, duration: duration)
+
+        let layerInst = AVMutableVideoCompositionLayerInstruction(assetTrack: track)
+        let identity = CGAffineTransform.identity
+
+        // Filter clicks spaced at least 1.8s apart so zoom ramps never overlap
+        var filtered: [RecordedClickEvent] = []
+        for c in clicks where c.timestamp >= trimStart + 0.15 && c.timestamp <= trimEnd - 0.5 {
+            if let last = filtered.last, c.timestamp - last.timestamp < 1.8 {
+                continue
+            }
+            filtered.append(c)
+        }
+
+        let rampIn: Double = 0.28
+        let hold: Double = 0.85
+        let rampOut: Double = 0.35
+
+        for click in filtered {
+            let t0 = max(click.timestamp - 0.05, trimStart)
+            let tInEnd = t0 + rampIn
+            let tHoldEnd = min(tInEnd + hold, trimEnd - rampOut)
+            let tOutEnd = min(tHoldEnd + rampOut, trimEnd)
+            guard tHoldEnd > tInEnd && tOutEnd > tHoldEnd else { continue }
+
+            let focusX = click.normalizedPoint.x * naturalSize.width
+            let focusY = click.normalizedPoint.y * naturalSize.height
+            let rawTx = naturalSize.width / 2 - focusX * zoomScale
+            let rawTy = naturalSize.height / 2 - focusY * zoomScale
+            // Clamp translation so zoomed frame never exposes black borders
+            let minTx = naturalSize.width * (1 - zoomScale)
+            let minTy = naturalSize.height * (1 - zoomScale)
+            let clampedTx = min(max(rawTx, minTx), 0)
+            let clampedTy = min(max(rawTy, minTy), 0)
+
+            let zoomed = CGAffineTransform(translationX: clampedTx, y: clampedTy)
+                .scaledBy(x: zoomScale, y: zoomScale)
+
+            layerInst.setTransformRamp(
+                fromStart: identity,
+                toEnd: zoomed,
+                timeRange: CMTimeRange(
+                    start: CMTime(seconds: t0, preferredTimescale: 600),
+                    end: CMTime(seconds: tInEnd, preferredTimescale: 600)
+                )
+            )
+            layerInst.setTransform(zoomed, at: CMTime(seconds: tInEnd, preferredTimescale: 600))
+            layerInst.setTransformRamp(
+                fromStart: zoomed,
+                toEnd: identity,
+                timeRange: CMTimeRange(
+                    start: CMTime(seconds: tHoldEnd, preferredTimescale: 600),
+                    end: CMTime(seconds: tOutEnd, preferredTimescale: 600)
+                )
+            )
+        }
+
+        instruction.layerInstructions = [layerInst]
+        videoComp.instructions = [instruction]
+        return videoComp
     }
 
     private func exportTrimmedGIF() {

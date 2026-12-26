@@ -1,4 +1,5 @@
 import AppKit
+import CoreImage
 import PDFKit
 import SwiftUI
 import UniformTypeIdentifiers
@@ -23,6 +24,7 @@ public final class PDFToolkitCoordinator {
         window.tabbingMode = .preferred
         window.setContentSize(NSSize(width: 1080, height: 740))
         window.center()
+        window.setFrameAutosaveName("PrismPDFToolkitWindow")
         openWindows.append(window)
         DockPolicyCoordinator.shared.registerRegularWindow(window)
     }
@@ -39,6 +41,7 @@ public struct PDFToolkitWorkspaceView: View {
     @State private var bridge = PDFViewBridgeHolder()
     @State private var sidebarTab: SidebarMode = .thumbnails
     @State private var displayMode: PDFDisplayMode = .singlePageContinuous
+    @State private var smartDarkMode: Bool = PrismSettings.shared.pdfSmartDarkMode
     @State private var searchQuery: String = ""
     @State private var searchMatches: [PDFSelection] = []
     @State private var currentPageIndex: Int = 0
@@ -46,6 +49,7 @@ public struct PDFToolkitWorkspaceView: View {
     @State private var showEncryptSheet: Bool = false
     @State private var passwordInput: String = ""
     @State private var showSplitSheet: Bool = false
+    @State private var showSignatureSheet: Bool = false
     @State private var splitStartPage: Int = 1
     @State private var splitEndPage: Int = 1
     @State private var statusBanner: String?
@@ -72,6 +76,7 @@ public struct PDFToolkitWorkspaceView: View {
                     NativePDFKitContainer(
                         document: doc,
                         displayMode: displayMode,
+                        smartDarkMode: smartDarkMode,
                         bridge: bridge,
                         onPageChanged: { idx in
                             currentPageIndex = idx
@@ -92,6 +97,22 @@ public struct PDFToolkitWorkspaceView: View {
                 } label: {
                     Label("打开 PDF", systemImage: "doc.richtext")
                 }
+
+                Button {
+                    smartDarkMode.toggle()
+                    PrismSettings.shared.pdfSmartDarkMode = smartDarkMode
+                } label: {
+                    Label(smartDarkMode ? "退出暗黑阅读" : "智能暗黑模式", systemImage: smartDarkMode ? "sun.max.fill" : "moon.fill")
+                }
+                .help("智能反色护眼阅读（保持彩图色相自然）")
+
+                Button {
+                    showSignatureSheet = true
+                } label: {
+                    Label("手写签名", systemImage: "signature")
+                }
+                .disabled(pdfDocument == nil)
+                .help("使用触控板/鼠标绘制矢量签名并盖章到当前页")
 
                 Menu("阅读视图") {
                     Button("单页连续") { displayMode = .singlePageContinuous }
@@ -127,7 +148,12 @@ public struct PDFToolkitWorkspaceView: View {
                     Button("导出所有页为 PNG 图片...") { runExportImagesFlow() }
                         .disabled(pdfDocument == nil)
 
+                    Divider()
+
                     Button("扫描件离线 OCR 提取全文...") { runFullDocumentOCR() }
+                        .disabled(pdfDocument == nil)
+
+                    Button("导出双层可搜索 OCR PDF...") { runExportSearchableOCRPDF() }
                         .disabled(pdfDocument == nil)
                 }
 
@@ -143,6 +169,26 @@ public struct PDFToolkitWorkspaceView: View {
         }
         .sheet(isPresented: $showSplitSheet) {
             splitSheetView
+        }
+        .sheet(isPresented: $showSignatureSheet) {
+            SignaturePadSheet(
+                onInsertSignature: { strokes, padSize, color in
+                    showSignatureSheet = false
+                    if let page = bridge.pdfView?.currentPage ?? pdfDocument?.page(at: currentPageIndex) {
+                        PDFOperationsService.stampInkSignature(
+                            strokes: strokes,
+                            padSize: padSize,
+                            color: color,
+                            onto: page
+                        )
+                        bridge.pdfView?.layoutDocumentView()
+                        statusBanner = "已插入矢量手写签名到第 \(currentPageIndex + 1) 页"
+                    }
+                },
+                onCancel: {
+                    showSignatureSheet = false
+                }
+            )
         }
         .dropDestination(for: URL.self) { urls, _ in
             guard let first = urls.first else { return false }
@@ -622,11 +668,28 @@ public struct PDFToolkitWorkspaceView: View {
             }
         }
     }
+
+    private func runExportSearchableOCRPDF() {
+        guard let doc = pdfDocument else { return }
+        let save = NSSavePanel()
+        save.allowedContentTypes = [.pdf]
+        let base = documentURL?.deletingPathExtension().lastPathComponent ?? "Document"
+        save.nameFieldStringValue = "\(base)-SearchableOCR.pdf"
+        guard save.runModal() == .OK, let outURL = save.url else { return }
+
+        statusBanner = "正在生成双层可搜索 OCR PDF（离线 Vision）..."
+        Task { @MainActor in
+            let lines = await PDFOperationsService.exportSearchableOCRPDF(document: doc, outputURL: outURL)
+            statusBanner = "双层 OCR PDF 已导出（嵌入 \(lines) 行可搜索文本）"
+            NSWorkspace.shared.activateFileViewerSelecting([outURL])
+        }
+    }
 }
 
 private struct NativePDFKitContainer: NSViewRepresentable {
     let document: PDFDocument
     let displayMode: PDFDisplayMode
+    let smartDarkMode: Bool
     let bridge: PDFViewBridgeHolder
     let onPageChanged: (Int) -> Void
 
@@ -636,10 +699,12 @@ private struct NativePDFKitContainer: NSViewRepresentable {
 
     func makeNSView(context: Context) -> PDFView {
         let pdfView = PDFView(frame: .zero)
+        pdfView.wantsLayer = true
         pdfView.autoScales = true
         pdfView.displaysPageBreaks = true
         pdfView.displayMode = displayMode
         pdfView.document = document
+        applyDarkModeFilter(to: pdfView, enabled: smartDarkMode)
         bridge.pdfView = pdfView
         context.coordinator.observe(pdfView: pdfView)
         return pdfView
@@ -652,7 +717,19 @@ private struct NativePDFKitContainer: NSViewRepresentable {
         if nsView.displayMode != displayMode {
             nsView.displayMode = displayMode
         }
+        applyDarkModeFilter(to: nsView, enabled: smartDarkMode)
         bridge.pdfView = nsView
+    }
+
+    private func applyDarkModeFilter(to pdfView: PDFView, enabled: Bool) {
+        if enabled {
+            if let invert = CIFilter(name: "CIColorInvert"),
+               let hue = CIFilter(name: "CIHueAdjust", parameters: [kCIInputAngleKey: Double.pi]) {
+                pdfView.contentFilters = [invert, hue]
+            }
+        } else {
+            pdfView.contentFilters = []
+        }
     }
 
     @MainActor

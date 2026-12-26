@@ -60,6 +60,7 @@ public final class ClipboardService {
     public static let shared = ClipboardService()
 
     public private(set) var items: [ClipboardEntry] = []
+    public private(set) var pasteStack: [ClipboardEntry] = []
     public private(set) var targetAppName: String = "当前应用"
     public private(set) var targetAppBundleID: String?
     public var isTemporarilyPaused: Bool = false
@@ -474,7 +475,48 @@ public final class ClipboardService {
 
     public func pasteToActiveApp(entry: ClipboardEntry, plainTextOnly: Bool) {
         copyOnly(entry: entry, plainTextOnly: plainTextOnly)
+        triggerCommandVPaste()
+    }
 
+    public func pastePlainString(_ text: String) {
+        let pb = NSPasteboard.general
+        pb.clearContents()
+        pb.setString(text, forType: .string)
+        suppressNextChangeCount = pb.changeCount
+        triggerCommandVPaste()
+    }
+
+    public func enqueueToPasteStack(_ entry: ClipboardEntry) {
+        pasteStack.append(entry)
+    }
+
+    public func removeFromPasteStack(at index: Int) {
+        guard index >= 0 && index < pasteStack.count else { return }
+        pasteStack.remove(at: index)
+    }
+
+    public func clearPasteStack() {
+        pasteStack.removeAll()
+    }
+
+    /// Pops the next item from the FIFO Paste Stack and pastes it directly into the frontmost app.
+    @discardableResult
+    public func pasteNextFromStack() -> ClipboardEntry? {
+        guard !pasteStack.isEmpty else { return nil }
+        let next = pasteStack.removeFirst()
+        pasteToActiveApp(entry: next, plainTextOnly: false)
+        return next
+    }
+
+    /// Merges multiple selected clipboard entries into a single joined string and pastes it.
+    public func pasteMergedText(entries: [ClipboardEntry], separator: String = "\n") {
+        let joined = entries.compactMap { $0.textContent ?? $0.previewTitle }.joined(separator: separator)
+        guard !joined.isEmpty else { return }
+        quickPanel?.orderOut(nil)
+        pastePlainString(joined)
+    }
+
+    private func triggerCommandVPaste() {
         if let target = previousFrontApp, !target.isTerminated {
             target.activate(options: [])
         }

@@ -163,6 +163,19 @@ public struct PrismWorkspaceView: View {
                         HStack(spacing: 18) {
                             Toggle("鼠标点击扩散波纹高亮", isOn: $settings.showMouseClickEffects)
                             Toggle("光标跟随聚焦光环 (Cursor Halo)", isOn: $settings.showCursorHaloDuringRecording)
+                            Toggle("实时标注使用激光笔（3秒自动消隐）", isOn: $settings.liveDrawingLaserMode)
+                        }
+                        HStack(spacing: 18) {
+                            Toggle("点击自动平滑缩放导出 (Auto-Zoom)", isOn: $settings.enableAutoZoomOnRecordingClick)
+                            if settings.enableAutoZoomOnRecordingClick {
+                                HStack(spacing: 6) {
+                                    Text("缩放倍率 \(String(format: "%.2fx", settings.autoZoomScale))")
+                                        .font(.caption.monospacedDigit())
+                                        .foregroundStyle(.secondary)
+                                    Slider(value: $settings.autoZoomScale, in: 1.25...2.2, step: 0.05)
+                                        .frame(width: 120)
+                                }
+                            }
                         }
                     }
                     .font(.subheadline)
@@ -210,17 +223,19 @@ public struct PrismWorkspaceView: View {
 
                 permissionsTroubleshooterCard(permissions: permissions)
 
+                generalAndShortcutsCard
+
                 Text("七大原生模块独立启停开关（关闭即彻底卸载对应后台监听与内存）")
                     .font(.headline)
 
                 VStack(spacing: 10) {
-                    moduleSwitchRow("1. 截图、置顶贴图、标注与离线 OCR", subtitle: "快捷键 ⌥A / ⌥W / ⌥O / 双击修饰键", isOn: $settings.isCaptureEnabled)
-                    moduleSwitchRow("2. 高清录屏、系统内录与按键回显", subtitle: "快捷键 ⌥R", isOn: $settings.isRecorderEnabled)
-                    moduleSwitchRow("3. 剪贴板历史中心（自动过滤密码）", subtitle: "快捷键 ⌥V · 关闭后停止剪贴板定时器", isOn: $settings.isClipboardEnabled)
+                    moduleSwitchRow("1. 截图、置顶贴图、标注与离线 OCR", subtitle: "支持选区直接即时标注、Vision 敏感信息自动打码、长截图", isOn: $settings.isCaptureEnabled)
+                    moduleSwitchRow("2. 高清录屏、系统内录与按键回显", subtitle: "支持点击自动平滑缩放 (Auto-Zoom)、激光笔与单应用音频隔离", isOn: $settings.isRecorderEnabled)
+                    moduleSwitchRow("3. 剪贴板历史中心（自动过滤密码）", subtitle: "支持粘贴队列 (Paste Stack)、多选合并粘贴与智能文本变换", isOn: $settings.isClipboardEnabled)
                     moduleSwitchRow("4. 原生解压缩与清净归档器", subtitle: "支持 ZIP / 7Z / RAR / TAR / AAR", isOn: $settings.isArchiveEnabled)
                     moduleSwitchRow("5. 极速 EDR / HDR 看图与实况文本", subtitle: "支持双击图片极速打开", isOn: $settings.isImageViewerEnabled)
-                    moduleSwitchRow("6. 原生 PDFKit 阅读批注与工具箱", subtitle: "合并 / 拆分 / 离线压缩 / 加密 / OCR", isOn: $settings.isPDFToolkitEnabled)
-                    moduleSwitchRow("7. 屏幕使用时间统计与护眼休息遮罩", subtitle: "快捷键 ⌥B · 关闭后停止活跃统计计时", isOn: $settings.isWellnessEnabled)
+                    moduleSwitchRow("6. 原生 PDFKit 阅读批注与工具箱", subtitle: "支持智能护眼暗黑模式、触控板手写签名与双层可搜索 OCR PDF", isOn: $settings.isPDFToolkitEnabled)
+                    moduleSwitchRow("7. 屏幕使用时间统计与护眼休息遮罩", subtitle: "关闭后停止活跃统计计时", isOn: $settings.isWellnessEnabled)
                 }
                 .padding(16)
                 .prismGlassCard(cornerRadius: 18)
@@ -247,6 +262,41 @@ public struct PrismWorkspaceView: View {
             permissions.refreshStatuses()
             await permissions.probeScreenCaptureLive()
         }
+    }
+
+    private var generalAndShortcutsCard: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            HStack {
+                Text("开机自启与全局快捷键录制（自动冲突检测）")
+                    .font(.headline)
+                Spacer()
+                Toggle("登录 macOS 时自动启动 Prism", isOn: $settings.launchAtLogin)
+                    .toggleStyle(.switch)
+                    .controlSize(.small)
+                    .font(.caption)
+
+                Button("全部恢复默认") {
+                    GlobalHotKeyCenter.shared.resetAllBindings()
+                }
+                .buttonStyle(.glass)
+                .controlSize(.small)
+            }
+
+            Divider().opacity(0.3)
+
+            VStack(spacing: 8) {
+                ForEach(GlobalHotKeyCenter.Action.allCases) { action in
+                    HStack {
+                        Text(action.title)
+                            .font(.subheadline)
+                        Spacer()
+                        ShortcutRecorderButton(action: action)
+                    }
+                }
+            }
+        }
+        .padding(16)
+        .prismGlassCard(cornerRadius: 18)
     }
 
     private func softwareUpdateCard(updater: GitHubUpdateChecker) -> some View {

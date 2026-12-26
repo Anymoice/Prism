@@ -19,6 +19,10 @@ public struct ClipboardQuickPanelView: View {
     @State private var selectedFilter: FilterTab = .all
     @State private var selectedSourceApp: String? = nil
     @State private var selectedID: String?
+    @State private var isMultiSelectMode: Bool = false
+    @State private var multiSelectedIDs: [String] = []
+    @State private var transformedPreviewText: String? = nil
+    @State private var transformedLabel: String? = nil
     @FocusState private var isSearchFocused: Bool
 
     public enum FilterTab: String, CaseIterable, Identifiable {
@@ -181,11 +185,64 @@ public struct ClipboardQuickPanelView: View {
                 .padding(.vertical, 7)
                 .background(Capsule().fill(.primary.opacity(0.08)))
 
+            if !service.pasteStack.isEmpty {
+                Menu {
+                    Button("粘贴下一条 (⌥⇧V)") {
+                        onClose?()
+                        service.pasteNextFromStack()
+                    }
+                    Divider()
+                    ForEach(Array(service.pasteStack.enumerated()), id: \.offset) { idx, item in
+                        Button("\(idx + 1). \(String(item.previewTitle.prefix(24)))") {
+                            service.removeFromPasteStack(at: idx)
+                        }
+                    }
+                    Divider()
+                    Button("清空粘贴队列") {
+                        service.clearPasteStack()
+                    }
+                } label: {
+                    Label("队列 \(service.pasteStack.count)", systemImage: "text.line.first.and.arrowtriangle.forward")
+                        .font(.system(size: 11.5, weight: .semibold))
+                }
+                .menuStyle(.borderlessButton)
+                .padding(.horizontal, 9)
+                .padding(.vertical, 6)
+                .background(Capsule().fill(Color.accentColor.opacity(0.18)))
+                .help("FIFO 粘贴队列：按顺序逐条粘贴")
+            }
+
+            Button {
+                isMultiSelectMode.toggle()
+                if !isMultiSelectMode {
+                    multiSelectedIDs.removeAll()
+                }
+            } label: {
+                Image(systemName: isMultiSelectMode ? "checklist.checked" : "checklist")
+                    .frame(width: 28, height: 28)
+            }
+            .buttonStyle(.glass)
+            .tint(isMultiSelectMode ? .accentColor : nil)
+            .help("多选合并粘贴模式")
+
+            if isMultiSelectMode && !multiSelectedIDs.isEmpty {
+                Button("合并粘贴(\(multiSelectedIDs.count))") {
+                    let chosen = multiSelectedIDs.compactMap { id in
+                        service.items.first(where: { $0.id == id })
+                    }
+                    isMultiSelectMode = false
+                    multiSelectedIDs.removeAll()
+                    service.pasteMergedText(entries: chosen)
+                }
+                .buttonStyle(.glassProminent)
+                .controlSize(.small)
+            }
+
             Button {
                 service.clearUnpinned()
             } label: {
                 Image(systemName: "trash")
-                    .frame(width: 30, height: 30)
+                    .frame(width: 28, height: 28)
             }
             .buttonStyle(.glass)
             .help("清空所有未收藏记录")
@@ -194,7 +251,7 @@ public struct ClipboardQuickPanelView: View {
                 onOpenSettings?()
             } label: {
                 Image(systemName: "gearshape")
-                    .frame(width: 30, height: 30)
+                    .frame(width: 28, height: 28)
             }
             .buttonStyle(.glass)
             .help("剪贴板偏好设置")
@@ -308,8 +365,15 @@ public struct ClipboardQuickPanelView: View {
 
     private func listRowView(entry: ClipboardEntry, shortcutIndex: Int?) -> some View {
         let isSelected = (selectedEntry?.id == entry.id)
+        let isChecked = multiSelectedIDs.contains(entry.id)
 
         return HStack(spacing: 11) {
+            if isMultiSelectMode {
+                Image(systemName: isChecked ? "checkmark.circle.fill" : "circle")
+                    .foregroundStyle(isChecked ? Color.accentColor : Color.secondary)
+                    .font(.system(size: 16))
+            }
+
             rowAvatar(for: entry)
 
             VStack(alignment: .leading, spacing: 4) {
@@ -387,6 +451,15 @@ public struct ClipboardQuickPanelView: View {
         }
         .onTapGesture(count: 1) {
             selectedID = entry.id
+            transformedPreviewText = nil
+            transformedLabel = nil
+            if isMultiSelectMode {
+                if let idx = multiSelectedIDs.firstIndex(of: entry.id) {
+                    multiSelectedIDs.remove(at: idx)
+                } else {
+                    multiSelectedIDs.append(entry.id)
+                }
+            }
         }
     }
 
@@ -517,6 +590,16 @@ public struct ClipboardQuickPanelView: View {
                 .foregroundStyle(.secondary)
 
             Button {
+                service.enqueueToPasteStack(entry)
+            } label: {
+                Label("入队", systemImage: "text.badge.plus")
+                    .font(.system(size: 11.5, weight: .medium))
+            }
+            .buttonStyle(.glass)
+            .controlSize(.mini)
+            .help("加入 FIFO 粘贴队列，使用 ⌥⇧V 按顺序粘贴")
+
+            Button {
                 service.togglePin(entry)
             } label: {
                 Image(systemName: entry.isPinned ? "star.fill" : "star")
@@ -531,29 +614,36 @@ public struct ClipboardQuickPanelView: View {
     @ViewBuilder
     private func detailContextBar(for entry: ClipboardEntry) -> some View {
         switch entry.kind {
+        case .text:
+            if let text = entry.textContent, !text.isEmpty {
+                smartTextTransformStrip(for: text)
+            }
         case .link:
             if let text = entry.textContent?.trimmingCharacters(in: .whitespacesAndNewlines),
                let url = URL(string: text) {
-                HStack(spacing: 10) {
-                    Image(systemName: "safari")
-                        .font(.title3)
-                        .foregroundStyle(.blue)
-                    Text(url.host ?? text)
-                        .font(.system(size: 14, weight: .semibold))
-                        .lineLimit(1)
-                    Spacer()
-                    Button("在浏览器打开") {
-                        NSWorkspace.shared.open(url)
+                VStack(alignment: .leading, spacing: 8) {
+                    HStack(spacing: 10) {
+                        Image(systemName: "safari")
+                            .font(.title3)
+                            .foregroundStyle(.blue)
+                        Text(url.host ?? text)
+                            .font(.system(size: 14, weight: .semibold))
+                            .lineLimit(1)
+                        Spacer()
+                        Button("在浏览器打开") {
+                            NSWorkspace.shared.open(url)
+                        }
+                        .buttonStyle(.glass)
+                        .controlSize(.small)
                     }
-                    .buttonStyle(.glass)
-                    .controlSize(.small)
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 10)
+                    .background(
+                        RoundedRectangle(cornerRadius: 12, style: .continuous)
+                            .fill(.primary.opacity(0.07))
+                    )
+                    smartTextTransformStrip(for: text)
                 }
-                .padding(.horizontal, 14)
-                .padding(.vertical, 10)
-                .background(
-                    RoundedRectangle(cornerRadius: 12, style: .continuous)
-                        .fill(.primary.opacity(0.07))
-                )
             }
         case .image:
             if let path = entry.mediaPath, let img = NSImage(contentsOfFile: path) {
@@ -613,6 +703,57 @@ public struct ClipboardQuickPanelView: View {
             }
         default:
             EmptyView()
+        }
+    }
+
+    private func smartTextTransformStrip(for sourceText: String) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 6) {
+                    ForEach(ClipboardTextTransformer.Transform.allCases) { tf in
+                        Button(tf.rawValue) {
+                            if let result = ClipboardTextTransformer.apply(tf, to: sourceText) {
+                                transformedPreviewText = result
+                                transformedLabel = tf.rawValue
+                            }
+                        }
+                        .buttonStyle(.glass)
+                        .controlSize(.mini)
+                    }
+                }
+            }
+
+            if let preview = transformedPreviewText, let label = transformedLabel {
+                VStack(alignment: .leading, spacing: 6) {
+                    HStack {
+                        Label("智能变换：\(label)", systemImage: "wand.and.stars")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(.cyan)
+                        Spacer()
+                        Button("粘贴结果") {
+                            onClose?()
+                            service.pastePlainString(preview)
+                        }
+                        .buttonStyle(.glassProminent)
+                        .controlSize(.mini)
+
+                        Button("关闭") {
+                            transformedPreviewText = nil
+                            transformedLabel = nil
+                        }
+                        .buttonStyle(.plain)
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                    }
+
+                    Text(preview)
+                        .font(.system(size: 11.5, design: .monospaced))
+                        .lineLimit(4)
+                        .textSelection(.enabled)
+                }
+                .padding(8)
+                .background(RoundedRectangle(cornerRadius: 10).fill(.primary.opacity(0.07)))
+            }
         }
     }
 

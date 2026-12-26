@@ -1,5 +1,6 @@
 import Foundation
 import Observation
+import ServiceManagement
 
 /// Central user configuration & modular feature switchboard for Prism.
 /// Disabling any module immediately notifies its service to release timers and memory.
@@ -9,6 +10,27 @@ public final class PrismSettings {
     public static let shared = PrismSettings()
 
     private let defaults = UserDefaults.standard
+
+    // MARK: - System Launch at Login (SMAppService)
+
+    public var launchAtLogin: Bool {
+        didSet {
+            defaults.set(launchAtLogin, forKey: Keys.launchAtLogin)
+            applyLaunchAtLogin(launchAtLogin)
+        }
+    }
+
+    private func applyLaunchAtLogin(_ enabled: Bool) {
+        do {
+            if enabled {
+                try SMAppService.mainApp.register()
+            } else {
+                try SMAppService.mainApp.unregister()
+            }
+        } catch {
+            // Non-fatal in dev/ad-hoc environments without Login Items approval
+        }
+    }
 
     // MARK: - 7 Modular Feature Switches
 
@@ -81,6 +103,18 @@ public final class PrismSettings {
     public var showCursorHaloDuringRecording: Bool {
         didSet { defaults.set(showCursorHaloDuringRecording, forKey: Keys.showCursorHalo) }
     }
+    public var enableAutoZoomOnRecordingClick: Bool {
+        didSet { defaults.set(enableAutoZoomOnRecordingClick, forKey: Keys.autoZoomOnClick) }
+    }
+    public var autoZoomScale: Double {
+        didSet { defaults.set(autoZoomScale, forKey: Keys.autoZoomScale) }
+    }
+    public var liveDrawingLaserMode: Bool {
+        didSet { defaults.set(liveDrawingLaserMode, forKey: Keys.liveLaserMode) }
+    }
+    public var pdfSmartDarkMode: Bool {
+        didSet { defaults.set(pdfSmartDarkMode, forKey: Keys.pdfSmartDarkMode) }
+    }
 
     // MARK: - 1Capture Unified Capture Preferences
 
@@ -151,6 +185,7 @@ public final class PrismSettings {
     }
 
     private enum Keys {
+        static let launchAtLogin = "prism.general.launchAtLogin"
         static let captureEnabled = "prism.module.capture"
         static let recorderEnabled = "prism.module.recorder"
         static let clipboardEnabled = "prism.module.clipboard"
@@ -171,6 +206,10 @@ public final class PrismSettings {
         static let recorderCountdown = "prism.recorder.countdown"
         static let showClickEffects = "prism.recorder.clickEffects"
         static let showCursorHalo = "prism.recorder.cursorHalo"
+        static let autoZoomOnClick = "prism.recorder.autoZoomOnClick"
+        static let autoZoomScale = "prism.recorder.autoZoomScale"
+        static let liveLaserMode = "prism.recorder.liveLaserMode"
+        static let pdfSmartDarkMode = "prism.pdf.smartDarkMode"
         static let doubleTapModifier = "prism.capture.doubleTapModifier"
         static let onePixelBorder = "prism.capture.onePixelBorder"
         static let watermarkText = "prism.capture.watermarkText"
@@ -185,6 +224,7 @@ public final class PrismSettings {
 
     private init() {
         defaults.register(defaults: [
+            Keys.launchAtLogin: false,
             Keys.captureEnabled: true,
             Keys.recorderEnabled: true,
             Keys.clipboardEnabled: true,
@@ -210,6 +250,10 @@ public final class PrismSettings {
             Keys.recorderCountdown: 3,
             Keys.showClickEffects: true,
             Keys.showCursorHalo: false,
+            Keys.autoZoomOnClick: true,
+            Keys.autoZoomScale: 1.65,
+            Keys.liveLaserMode: false,
+            Keys.pdfSmartDarkMode: false,
             Keys.doubleTapModifier: DoubleTapModifier.option.rawValue,
             Keys.onePixelBorder: false,
             Keys.watermarkText: "Captured with Prism",
@@ -221,6 +265,7 @@ public final class PrismSettings {
             Keys.idleThreshold: 180
         ])
 
+        self.launchAtLogin = (SMAppService.mainApp.status == .enabled) || defaults.bool(forKey: Keys.launchAtLogin)
         self.isCaptureEnabled = defaults.bool(forKey: Keys.captureEnabled)
         self.isRecorderEnabled = defaults.bool(forKey: Keys.recorderEnabled)
         self.isClipboardEnabled = defaults.bool(forKey: Keys.clipboardEnabled)
@@ -243,6 +288,10 @@ public final class PrismSettings {
         self.recorderCountdownSeconds = defaults.integer(forKey: Keys.recorderCountdown)
         self.showMouseClickEffects = defaults.bool(forKey: Keys.showClickEffects)
         self.showCursorHaloDuringRecording = defaults.bool(forKey: Keys.showCursorHalo)
+        self.enableAutoZoomOnRecordingClick = defaults.bool(forKey: Keys.autoZoomOnClick)
+        self.autoZoomScale = defaults.double(forKey: Keys.autoZoomScale)
+        self.liveDrawingLaserMode = defaults.bool(forKey: Keys.liveLaserMode)
+        self.pdfSmartDarkMode = defaults.bool(forKey: Keys.pdfSmartDarkMode)
         self.doubleTapModifier = DoubleTapModifier(
             rawValue: defaults.string(forKey: Keys.doubleTapModifier) ?? ""
         ) ?? .option

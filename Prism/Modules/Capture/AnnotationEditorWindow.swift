@@ -24,6 +24,7 @@ public final class AnnotationEditorCoordinator {
         window.titlebarAppearsTransparent = true
         window.setContentSize(NSSize(width: 1120, height: 740))
         window.center()
+        window.setFrameAutosaveName("PrismAnnotationEditorWindow")
         openWindows.append(window)
         DockPolicyCoordinator.shared.registerRegularWindow(window)
     }
@@ -31,6 +32,7 @@ public final class AnnotationEditorCoordinator {
 
 public struct AnnotationItem: Identifiable, Sendable {
     public enum Tool: String, CaseIterable, Identifiable, Sendable {
+        case select = "选择/移动"
         case remark = "批注气泡"
         case arrow = "箭头"
         case rectangle = "矩形"
@@ -50,6 +52,7 @@ public struct AnnotationItem: Identifiable, Sendable {
 
         public var icon: String {
             switch self {
+            case .select: return "cursorarrow"
             case .remark: return "text.bubble.fill"
             case .arrow: return "arrow.up.right"
             case .rectangle: return "rectangle"
@@ -113,6 +116,8 @@ public struct AnnotationEditorView: View {
     @State private var items: [AnnotationItem] = []
     @State private var redoStack: [AnnotationItem] = []
     @State private var activeDraft: AnnotationItem?
+    @State private var selectedItemID: UUID?
+    @State private var dragMoveOriginItem: AnnotationItem?
     @State private var nextStepNumber: Int = 1
     @State private var pendingText: String = "这里需要修改"
 
@@ -223,9 +228,30 @@ public struct AnnotationEditorView: View {
                     }
 
                     Button {
+                        runAutoRedact()
+                    } label: {
+                        Label("自动打码", systemImage: "shield.lefthalf.filled")
+                    }
+                    .buttonStyle(.glass)
+                    .disabled(isProcessingVision)
+                    .help("自动识别手机号/邮箱/API Key/IP 并添加马赛克图层")
+
+                    if selectedItemID != nil {
+                        Button {
+                            items.removeAll { $0.id == selectedItemID }
+                            selectedItemID = nil
+                            statusBanner = "已删除选中图层"
+                        } label: {
+                            Label("删除选中", systemImage: "trash")
+                        }
+                        .buttonStyle(.glass)
+                        .tint(.red)
+                    }
+
+                    Button {
                         runRemoveBackground()
                     } label: {
-                        Label(isProcessingVision ? "抠图中..." : "一键去背景", systemImage: "person.and.background.dotted")
+                        Label(isProcessingVision ? "处理中..." : "一键去背景", systemImage: "person.and.background.dotted")
                     }
                     .buttonStyle(.glass)
                     .disabled(isProcessingVision)
@@ -405,6 +431,14 @@ public struct AnnotationEditorView: View {
                         let allItems = items + (activeDraft.map { [$0] } ?? [])
                         for item in allItems {
                             draw(item: item, in: &context, canvasSize: size, sourceImage: processedBase)
+                            if item.id == selectedItemID {
+                                let bounds = boundingRect(for: item, in: size).insetBy(dx: -6, dy: -6)
+                                context.stroke(
+                                    Path(roundedRect: bounds, cornerRadius: 6),
+                                    with: .color(.cyan),
+                                    style: StrokeStyle(lineWidth: 1.5, dash: [5, 3])
+                                )
+                            }
                         }
 
                         if enableWatermark && !watermarkText.isEmpty {
@@ -423,6 +457,27 @@ public struct AnnotationEditorView: View {
                             .onChanged { value in
                                 let normStart = normalize(value.startLocation, in: proxy.size)
                                 let normEnd = normalize(value.location, in: proxy.size)
+
+                                if selectedTool == .select {
+                                    if dragMoveOriginItem == nil {
+                                        if let hit = hitTestItem(at: value.startLocation, in: proxy.size) {
+                                            selectedItemID = hit.id
+                                            dragMoveOriginItem = hit
+                                        } else {
+                                            selectedItemID = nil
+                                        }
+                                    }
+                                    if let origin = dragMoveOriginItem,
+                                       let idx = items.firstIndex(where: { $0.id == origin.id }) {
+                                        let dx = normEnd.x - normStart.x
+                                        let dy = normEnd.y - normStart.y
+                                        items[idx].start = CGPoint(x: origin.start.x + dx, y: origin.start.y + dy)
+                                        items[idx].end = CGPoint(x: origin.end.x + dx, y: origin.end.y + dy)
+                                        items[idx].points = origin.points.map { CGPoint(x: $0.x + dx, y: $0.y + dy) }
+                                    }
+                                    return
+                                }
+
                                 if activeDraft == nil {
                                     activeDraft = AnnotationItem(
                                         tool: selectedTool,
@@ -442,6 +497,10 @@ public struct AnnotationEditorView: View {
                                 }
                             }
                             .onEnded { _ in
+                                if selectedTool == .select {
+                                    dragMoveOriginItem = nil
+                                    return
+                                }
                                 if let finalized = activeDraft {
                                     items.append(finalized)
                                     redoStack.removeAll()
@@ -459,6 +518,62 @@ public struct AnnotationEditorView: View {
                 contentMode: .fit
             )
             .padding(hasBackdrop ? backdropPadding : 0)
+        }
+    }
+
+    // MARK: - Layer Hit Testing & Auto-Redact
+
+    private func boundingRect(for item: AnnotationItem, in size: CGSize) -> CGRect {
+        if item.tool == .pen && !item.points.isEmpty {
+            let xs = item.points.map { $0.x * size.width }
+            let ys = item.points.map { $0.y * size.height }
+            let minX = xs.min() ?? 0, maxX = xs.max() ?? 0
+            let minY = ys.min() ?? 0, maxY = ys.max() ?? 0
+            return CGRect(x: minX, y: minY, width: max(maxX - minX, 24), height: max(maxY - minY, 24))
+        }
+        let r = rectFromNormalized(item.start, item.end, in: size)
+        if r.width < 24 || r.height < 24 {
+            let c = denormalize(item.end, in: size)
+            return CGRect(x: c.x - 18, y: c.y - 18, width: 36, height: 36)
+        }
+        return r
+    }
+
+    private func hitTestItem(at point: CGPoint, in size: CGSize) -> AnnotationItem? {
+        for item in items.reversed() {
+            if boundingRect(for: item, in: size).insetBy(dx: -10, dy: -10).contains(point) {
+                return item
+            }
+        }
+        return nil
+    }
+
+    private func runAutoRedact() {
+        isProcessingVision = true
+        let source = currentBaseCGImage
+        Task { @MainActor in
+            let matches = await SensitiveInfoRedactor.detectSensitiveBoxes(in: source)
+            isProcessingVision = false
+            if matches.isEmpty {
+                statusBanner = "未检测到敏感信息（手机号/邮箱/API Key/IP）"
+            } else {
+                for m in matches {
+                    let r = m.normalizedTopLeftRect
+                    items.append(
+                        AnnotationItem(
+                            tool: .mosaic,
+                            start: CGPoint(x: r.minX, y: r.minY),
+                            end: CGPoint(x: r.maxX, y: r.maxY),
+                            points: [],
+                            color: .black,
+                            lineWidth: 1,
+                            stepNumber: 0,
+                            textValue: m.kind
+                        )
+                    )
+                }
+                statusBanner = "已自动打码 \(matches.count) 处敏感信息（可用选择工具调整或删除）"
+            }
         }
     }
 
@@ -485,6 +600,8 @@ public struct AnnotationEditorView: View {
         let rect = rectFromNormalized(item.start, item.end, in: canvasSize)
 
         switch item.tool {
+        case .select:
+            break
         case .remark:
             // 1Capture Remark: Arrow pointing to p1 + rounded callout note box anchored at p2
             var arrowPath = Path()

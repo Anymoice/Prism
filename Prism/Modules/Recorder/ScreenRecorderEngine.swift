@@ -95,7 +95,8 @@ public final class ScreenRecorderEngine: NSObject {
             presentRecorderHUD()
             mouseFeedbackOverlay.start(
                 showClicks: settings.showMouseClickEffects,
-                showHalo: settings.showCursorHaloDuringRecording
+                showHalo: settings.showCursorHaloDuringRecording,
+                cropRect: cropRect
             )
             if showCameraOverlay {
                 syncCameraOverlay()
@@ -180,6 +181,8 @@ public final class ScreenRecorderEngine: NSObject {
         guard isRecording else { return }
         timerTask?.cancel()
 
+        let capturedClicks = mouseFeedbackOverlay.stopAndReturnClicks()
+
         if let scStream {
             try? await scStream.stopCapture()
         }
@@ -196,7 +199,7 @@ public final class ScreenRecorderEngine: NSObject {
 
         if let finalURL, FileManager.default.fileExists(atPath: finalURL.path) {
             if formatUsed == .mp4 {
-                RecordingTrimStudioCoordinator.shared.openStudio(for: finalURL)
+                RecordingTrimStudioCoordinator.shared.openStudio(for: finalURL, clickEvents: capturedClicks)
             } else {
                 NSWorkspace.shared.activateFileViewerSelecting([finalURL])
             }
