@@ -364,7 +364,7 @@ private enum CaptureOverlayOutcome {
     case pin(CGImage, CGRect?)
     case ocr(CGImage, CGRect?)
     case removeBackground(CGImage, CGRect?)
-    case scrollingCapture(CGRect, ScrollingCaptureEngine.ScrollDirection)
+    case scrollingCapture(CGRect, ScrollingCaptureEngine.Direction)
     case recordRegion(CGRect, Bool)
     case share(CGImage, CGRect?)
 }
@@ -602,7 +602,7 @@ private final class CaptureOverlayController {
         }
     }
 
-    func commitScroll(direction: ScrollingCaptureEngine.ScrollDirection) {
+    func commitScroll(direction: ScrollingCaptureEngine.Direction) {
         let rect = lockedSelection ?? CGRect(origin: .zero, size: screenFrame.size)
         onOutcome(.scrollingCapture(appKitScreenRect(for: rect), direction))
     }
