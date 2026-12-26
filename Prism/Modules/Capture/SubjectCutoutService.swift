@@ -83,4 +83,46 @@ public enum CaptureImageProcessor {
         }
         return blended.composited(over: composite)
     }
+
+    public enum RegionEffect: Sendable {
+        case mosaic
+        case colorfulBlur
+        case gaussianBlur
+        case smartErase
+    }
+
+    /// Applies a privacy/erase effect to a normalized top-left rectangle on a `CGImage`.
+    public static func applyRegionEffect(
+        _ effect: RegionEffect,
+        to cgImage: CGImage,
+        normalizedTopLeftRect: CGRect
+    ) -> CGImage {
+        let baseCI = CIImage(cgImage: cgImage)
+        let extent = baseCI.extent
+        let px = normalizedTopLeftRect.origin.x * extent.width
+        let pyTop = normalizedTopLeftRect.origin.y * extent.height
+        let pw = normalizedTopLeftRect.width * extent.width
+        let ph = normalizedTopLeftRect.height * extent.height
+        // CoreImage origin is bottom-left
+        let ciRect = CGRect(x: px, y: extent.height - pyTop - ph, width: pw, height: ph).intersection(extent)
+        guard !ciRect.isEmpty else { return cgImage }
+
+        let resultCI: CIImage
+        switch effect {
+        case .mosaic:
+            let filtered = makeMosaicCI(from: baseCI).cropped(to: ciRect)
+            resultCI = filtered.composited(over: baseCI)
+        case .colorfulBlur:
+            let filtered = makeColorfulBlurredCI(from: baseCI).cropped(to: ciRect)
+            resultCI = filtered.composited(over: baseCI)
+        case .gaussianBlur:
+            let filtered = makeGaussianBlurredCI(from: baseCI).cropped(to: ciRect)
+            resultCI = filtered.composited(over: baseCI)
+        case .smartErase:
+            resultCI = applySmartErase(to: baseCI, pixelRect: ciRect, extent: extent)
+        }
+
+        let context = CIContext()
+        return context.createCGImage(resultCI, from: extent) ?? cgImage
+    }
 }

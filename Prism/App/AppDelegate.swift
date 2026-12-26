@@ -101,10 +101,82 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegat
             img?.isTemplate = true
             button.image = img
             button.target = self
-            button.action = #selector(toggleMenuBarHub(_:))
+            button.action = #selector(handleStatusItemClick(_:))
+            button.sendAction(on: [.leftMouseUp, .rightMouseUp])
         }
         self.statusItem = item
     }
+
+    @objc private func handleStatusItemClick(_ sender: Any?) {
+        if let event = NSApp.currentEvent, event.type == .rightMouseUp {
+            closeMenuBarHub()
+            showStatusBarRightClickMenu()
+            return
+        }
+        toggleMenuBarHub(sender)
+    }
+
+    private func showStatusBarRightClickMenu() {
+        guard let item = statusItem else { return }
+        let menu = NSMenu(title: "Prism 快捷菜单")
+
+        menu.addItem(makeMenuItem("全能区域截图 / 标注 / 录屏", action: #selector(menuCaptureArea)))
+        if ScreenshotCoordinator.shared.lastCapturedRect != nil {
+            menu.addItem(makeMenuItem("重截上一次区域", action: #selector(menuCaptureLastArea)))
+        }
+        menu.addItem(makeMenuItem("窗口吸附截图", action: #selector(menuCaptureWindow)))
+        menu.addItem(makeMenuItem("全屏立即截图", action: #selector(menuCaptureFullScreen)))
+        menu.addItem(makeMenuItem("框选离线 OCR 识字", action: #selector(menuCaptureOCR)))
+        menu.addItem(.separator())
+
+        menu.addItem(makeMenuItem("将剪贴板图片 / 文字贴图到桌面", action: #selector(menuPinClipboard)))
+        if PinnedImageManager.shared.lastClosedImage != nil {
+            menu.addItem(makeMenuItem("恢复最近关闭的贴图", action: #selector(menuRestoreLastPin)))
+        }
+        if !PinnedImageManager.shared.activePanels.isEmpty {
+            let title = PinnedImageManager.shared.allHidden ? "显示全部置顶贴图" : "隐藏全部置顶贴图"
+            menu.addItem(makeMenuItem(title, action: #selector(menuToggleAllPins)))
+            menu.addItem(makeMenuItem("关闭全部置顶贴图", action: #selector(menuCloseAllPins)))
+        }
+        menu.addItem(.separator())
+
+        let recTitle = ScreenRecorderEngine.shared.isRecording ? "停止当前录屏" : "开始全屏高清录屏"
+        menu.addItem(makeMenuItem(recTitle, action: #selector(menuToggleRecord)))
+        menu.addItem(makeMenuItem("剪贴板历史中心", action: #selector(menuOpenClipboard)))
+        menu.addItem(makeMenuItem("全局命令面板 (⌘⇧P)", action: #selector(menuCommandPalette)))
+        menu.addItem(.separator())
+
+        menu.addItem(makeMenuItem("打开 Prism 主工作台", action: #selector(menuOpenWorkspace)))
+        menu.addItem(makeMenuItem("模块开关、快捷键与检查更新...", action: #selector(menuOpenSettings)))
+        menu.addItem(.separator())
+        menu.addItem(makeMenuItem("退出 Prism", action: #selector(menuQuit)))
+
+        item.menu = menu
+        item.button?.performClick(nil)
+        item.menu = nil
+    }
+
+    private func makeMenuItem(_ title: String, action: Selector) -> NSMenuItem {
+        let m = NSMenuItem(title: title, action: action, keyEquivalent: "")
+        m.target = self
+        return m
+    }
+
+    @objc private func menuCaptureArea() { ScreenshotCoordinator.shared.startCapture(mode: .interactiveArea) }
+    @objc private func menuCaptureLastArea() { ScreenshotCoordinator.shared.startCapture(mode: .lastArea) }
+    @objc private func menuCaptureWindow() { ScreenshotCoordinator.shared.startCapture(mode: .interactiveWindow) }
+    @objc private func menuCaptureFullScreen() { ScreenshotCoordinator.shared.startCapture(mode: .fullScreen) }
+    @objc private func menuCaptureOCR() { ScreenshotCoordinator.shared.startCapture(mode: .interactiveOCR) }
+    @objc private func menuPinClipboard() { PinnedImageManager.shared.pinCurrentClipboardImage() }
+    @objc private func menuRestoreLastPin() { PinnedImageManager.shared.restoreLastClosedPin() }
+    @objc private func menuToggleAllPins() { PinnedImageManager.shared.toggleHideShowAll() }
+    @objc private func menuCloseAllPins() { PinnedImageManager.shared.closeAll() }
+    @objc private func menuToggleRecord() { ScreenRecorderEngine.shared.toggleRecording() }
+    @objc private func menuOpenClipboard() { ClipboardService.shared.toggleQuickPanel() }
+    @objc private func menuCommandPalette() { CommandPaletteCoordinator.shared.toggle() }
+    @objc private func menuOpenWorkspace() { openMainWorkspace(section: .wellness) }
+    @objc private func menuOpenSettings() { openMainWorkspace(section: .settings) }
+    @objc private func menuQuit() { NSApplication.shared.terminate(nil) }
 
     @objc private func toggleMenuBarHub(_ sender: Any?) {
         if let panel = menuBarPanel, panel.isVisible {

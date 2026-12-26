@@ -154,6 +154,44 @@ public struct AnnotationEditorView: View {
                                 maxHeight: max(geo.size.height - 120, 220)
                             )
                             .position(x: geo.size.width / 2, y: geo.size.height / 2 + 28)
+                            .contextMenu {
+                                Button("复制并保留编辑状态") {
+                                    if let img = renderFinalNSImage() {
+                                        NSPasteboard.general.clearContents()
+                                        NSPasteboard.general.writeObjects([img])
+                                        statusBanner = "已复制（保留当前编辑状态）"
+                                    }
+                                }
+                                Button("保存为 PNG...") { saveRenderedPNG() }
+                                Button("置顶贴图到桌面") {
+                                    if let img = renderFinalNSImage() {
+                                        PinnedImageManager.shared.pin(image: img)
+                                        statusBanner = "已置顶贴图"
+                                    }
+                                }
+                                Divider()
+                                Button("敏感信息一键自动打码") { runAutoRedact() }
+                                Button("Vision 一键去背景") { runRemoveBackground() }
+                                Button(showStyleInspector ? "隐藏美化与水印面板" : "显示美化与水印面板") {
+                                    withAnimation(.spring(duration: 0.22)) { showStyleInspector.toggle() }
+                                }
+                                Divider()
+                                if selectedItemID != nil {
+                                    Button("删除选中图层") {
+                                        items.removeAll { $0.id == selectedItemID }
+                                        selectedItemID = nil
+                                        statusBanner = "已删除选中图层"
+                                    }
+                                }
+                                Button("撤销上一笔") {
+                                    if let last = items.popLast() { redoStack.append(last) }
+                                }
+                                .disabled(items.isEmpty)
+                                Button("重做") {
+                                    if let restored = redoStack.popLast() { items.append(restored) }
+                                }
+                                .disabled(redoStack.isEmpty)
+                            }
                     }
                 }
 
