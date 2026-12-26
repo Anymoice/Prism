@@ -20,6 +20,7 @@ public enum CaptureInlineTool: String, CaseIterable, Identifiable, Sendable {
     case zoomLoupe = "局部放大 (Z)"
     case sticker = "表情贴纸 (K)"
     case smartErase = "智能消除 (X)"
+    case ruler = "像素标尺 (U)"
 
     public var id: String { rawValue }
 
@@ -40,6 +41,7 @@ public enum CaptureInlineTool: String, CaseIterable, Identifiable, Sendable {
         case .zoomLoupe: return "plus.magnifyingglass"
         case .sticker: return "face.smiling"
         case .smartErase: return "eraser.fill"
+        case .ruler: return "ruler"
         }
     }
 }
@@ -417,6 +419,28 @@ public enum CaptureInlineRenderer {
 
         case .smartErase:
             ctx.fill(Path(roundedRect: r, cornerRadius: 5), with: .color(Color.white.opacity(0.88)))
+
+        case .ruler:
+            let dx = abs(p2.x - p1.x)
+            let dy = abs(p2.y - p1.y)
+            let dist = hypot(dx, dy)
+            var path = Path()
+            path.move(to: p1)
+            path.addLine(to: p2)
+            let angle = atan2(p2.y - p1.y, p2.x - p1.x) + .pi / 2
+            let cap: CGFloat = 7
+            path.move(to: CGPoint(x: p1.x - cap * cos(angle), y: p1.y - cap * sin(angle)))
+            path.addLine(to: CGPoint(x: p1.x + cap * cos(angle), y: p1.y + cap * sin(angle)))
+            path.move(to: CGPoint(x: p2.x - cap * cos(angle), y: p2.y - cap * sin(angle)))
+            path.addLine(to: CGPoint(x: p2.x + cap * cos(angle), y: p2.y + cap * sin(angle)))
+            ctx.stroke(path, with: .color(.cyan), style: StrokeStyle(lineWidth: 2, lineCap: .round))
+
+            let label = "\(Int(round(dx)))×\(Int(round(dy))) · \(Int(round(dist)))px"
+            let mid = CGPoint(x: (p1.x + p2.x) / 2, y: (p1.y + p2.y) / 2 - 14)
+            let pill = CGRect(x: mid.x - 58, y: mid.y - 10, width: 116, height: 20)
+            ctx.fill(Path(roundedRect: pill, cornerRadius: 6), with: .color(Color(white: 0.1).opacity(0.9)))
+            ctx.stroke(Path(roundedRect: pill, cornerRadius: 6), with: .color(.cyan.opacity(0.8)), lineWidth: 1)
+            ctx.draw(Text(label).font(.system(size: 10.5, weight: .bold, design: .monospaced)).foregroundStyle(.cyan), at: mid)
         }
     }
 
@@ -453,14 +477,15 @@ public enum CaptureInlineRenderer {
         return nil
     }
 
-    // MARK: - High-DPI Final Image Rendering (SwiftUI ImageRenderer + Pixel Effects)
+    // MARK: - High-DPI Final Image Rendering (SwiftUI ImageRenderer + Pixel Effects + Quick Beautify)
 
     @MainActor
     public static func renderFinalCGImage(
         base: CGImage,
         elements: [CaptureInlineElement],
         scaleFactor: CGFloat,
-        addOnePixelBorder: Bool = PrismSettings.shared.screenshotOnePixelBorder
+        addOnePixelBorder: Bool = PrismSettings.shared.screenshotOnePixelBorder,
+        inlineBackdrop: BackdropPreset = .none
     ) -> CGImage {
         let processedBase = applyPixelEffects(to: base, elements: elements)
         let ptSize = CGSize(
@@ -468,7 +493,7 @@ public enum CaptureInlineRenderer {
             height: CGFloat(processedBase.height) / scaleFactor
         )
 
-        let view = ZStack {
+        let coreImage = ZStack {
             Image(decorative: processedBase, scale: scaleFactor)
                 .resizable()
                 .frame(width: ptSize.width, height: ptSize.height)
@@ -487,7 +512,23 @@ public enum CaptureInlineRenderer {
         }
         .frame(width: ptSize.width, height: ptSize.height)
 
-        let renderer = ImageRenderer(content: view)
+        let hasBackdrop = inlineBackdrop != .none
+        let padding: CGFloat = hasBackdrop ? 36 : 0
+        let finalView = ZStack {
+            if hasBackdrop {
+                LinearGradient(
+                    colors: inlineBackdrop.colors,
+                    startPoint: .topLeading,
+                    endPoint: .bottomTrailing
+                )
+            }
+            coreImage
+                .clipShape(RoundedRectangle(cornerRadius: hasBackdrop ? 12 : 0, style: .continuous))
+                .shadow(color: .black.opacity(hasBackdrop ? 0.32 : 0), radius: 18, y: 10)
+        }
+        .frame(width: ptSize.width + padding * 2, height: ptSize.height + padding * 2)
+
+        let renderer = ImageRenderer(content: finalView)
         renderer.scale = scaleFactor
         return renderer.cgImage ?? processedBase
     }

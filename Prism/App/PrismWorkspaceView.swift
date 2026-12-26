@@ -80,15 +80,41 @@ public struct PrismWorkspaceView: View {
                     Text("1Capture 风格一体化截图、长截图与贴图套件")
                         .font(.headline)
 
-                    HStack(spacing: 18) {
+                    HStack(spacing: 16) {
                         Picker("快捷双击唤起", selection: $settings.doubleTapModifier) {
                             ForEach(PrismSettings.DoubleTapModifier.allCases) { mode in
                                 Text(mode.title).tag(mode)
                             }
                         }
-                        .frame(width: 240)
+                        .frame(width: 225)
 
-                        Toggle("截图默认附加 1px 精致描边", isOn: $settings.screenshotOnePixelBorder)
+                        Picker("选区默认工具", selection: $settings.defaultCaptureTool) {
+                            ForEach(CaptureInlineTool.allCases) { tool in
+                                Text(tool.rawValue).tag(tool)
+                            }
+                        }
+                        .frame(width: 210)
+
+                        Picker("截图翻译目标语言", selection: $settings.translationTargetLanguage) {
+                            ForEach(TranslationTargetLanguage.allCases) { lang in
+                                Text(lang.label).tag(lang)
+                            }
+                        }
+                        .frame(width: 190)
+                    }
+                    .font(.subheadline)
+
+                    HStack(spacing: 18) {
+                        Toggle("选区时显示 5x 放大镜与色值", isOn: $settings.showCaptureMagnifierLoupe)
+                        Toggle("截图快门提示音", isOn: $settings.playCaptureShutterSound)
+                        Toggle("默认附加 1px 描边", isOn: $settings.screenshotOnePixelBorder)
+
+                        HStack(spacing: 6) {
+                            Text("文件名前缀:").foregroundStyle(.secondary)
+                            TextField("Prism", text: $settings.customScreenshotFilePrefix)
+                                .textFieldStyle(.roundedBorder)
+                                .frame(width: 96)
+                        }
                     }
                     .font(.subheadline)
 
@@ -97,21 +123,29 @@ public struct PrismWorkspaceView: View {
                             Button {
                                 ScreenshotCoordinator.shared.startCapture(mode: .interactiveArea)
                             } label: {
-                                Label("全能框选 (标注/长截图/录屏/抠图)", systemImage: "crop")
+                                Label("全能框选 (16项标注/翻译/标尺/长截图)", systemImage: "crop")
                             }
                             .buttonStyle(.glassProminent)
 
                             Button {
+                                ScreenshotCoordinator.shared.startCapture(mode: .lastArea)
+                            } label: {
+                                Label("重截上次区域", systemImage: "arrow.counterclockwise")
+                            }
+                            .buttonStyle(.glass)
+                            .disabled(ScreenshotCoordinator.shared.lastCapturedRect == nil)
+
+                            Button {
                                 ScreenshotCoordinator.shared.startCapture(mode: .interactiveOCR)
                             } label: {
-                                Label("框选离线 OCR (⌥O)", systemImage: "text.viewfinder")
+                                Label("框选离线 OCR", systemImage: "text.viewfinder")
                             }
                             .buttonStyle(.glass)
 
                             Button {
                                 PinnedImageManager.shared.pinCurrentClipboardImage()
                             } label: {
-                                Label("剪贴板图片贴图", systemImage: "pin.fill")
+                                Label("剪贴板图片/文字贴图", systemImage: "pin.fill")
                             }
                             .buttonStyle(.glass)
 

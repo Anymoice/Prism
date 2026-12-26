@@ -239,6 +239,9 @@ public final class ScreenshotCoordinator {
                 let picker = NSSharingServicePicker(items: [first.tempFileURL])
                 picker.show(relativeTo: contentView.bounds, of: contentView, preferredEdge: .minY)
             }
+        case .translate(let cg, let rect):
+            if let rect { lastCapturedRect = rect }
+            ScreenshotTranslationCoordinator.shared.translateAndPresent(cgImage: cg, scale: scale)
         }
     }
 
@@ -253,6 +256,7 @@ public final class ScreenshotCoordinator {
     }
 
     private func playShutterSound() {
+        guard PrismSettings.shared.playCaptureShutterSound else { return }
         NSSound(named: "Pop")?.play()
     }
 
@@ -348,7 +352,9 @@ public final class ScreenshotCoordinator {
         guard let data = CaptureInlineRenderer.encode(cgImage, format: format) else { return }
         let formatter = DateFormatter()
         formatter.dateFormat = "yyyy-MM-dd-HH.mm.ss"
-        let destination = folder.appendingPathComponent("Prism-\(formatter.string(from: Date())).\(format.fileExtension)")
+        let prefix = PrismSettings.shared.customScreenshotFilePrefix.trimmingCharacters(in: .whitespacesAndNewlines)
+        let safePrefix = prefix.isEmpty ? "Prism" : prefix
+        let destination = folder.appendingPathComponent("\(safePrefix)-\(formatter.string(from: Date())).\(format.fileExtension)")
         try? data.write(to: destination, options: .atomic)
     }
 }
@@ -363,6 +369,7 @@ private enum CaptureOverlayOutcome {
     case annotate(CGImage, CGRect?)
     case pin(CGImage, CGRect?)
     case ocr(CGImage, CGRect?)
+    case translate(CGImage, CGRect?)
     case removeBackground(CGImage, CGRect?)
     case scrollingCapture(CGRect, ScrollingCaptureEngine.Direction)
     case recordRegion(CGRect, Bool)
@@ -392,13 +399,14 @@ private final class CaptureOverlayController {
     var aspectPreset: CaptureAspectRatioPreset = .free
     var showShortcutTips: Bool = true
 
-    // 1Capture Full 15-Tool Inline State
-    var activeTool: CaptureInlineTool = .select
+    // 1Capture Full 16-Tool Inline State
+    var activeTool: CaptureInlineTool = PrismSettings.shared.defaultCaptureTool
     var strokeColor: NSColor = .systemRed
     var lineWidth: CGFloat = 3.5
     var shapeStyle: CaptureShapeStyle = .solid
     var mosaicStyle: CaptureMosaicStyle = .pixel
     var arrowStyle: CaptureArrowStyle = .standard
+    var inlineBackdrop: BackdropPreset = .none
     var pendingText: String = "这里需要修改"
     var selectedSticker: String = "👍"
 
@@ -510,7 +518,8 @@ private final class CaptureOverlayController {
         let finalCG = CaptureInlineRenderer.renderFinalCGImage(
             base: base,
             elements: elements,
-            scaleFactor: scaleFactor
+            scaleFactor: scaleFactor,
+            inlineBackdrop: inlineBackdrop
         )
         return (finalCG, targetRect)
     }
@@ -581,6 +590,12 @@ private final class CaptureOverlayController {
     func commitOCR() {
         if let (cg, rect) = renderFinalSelection() {
             onOutcome(.ocr(cg, rect))
+        }
+    }
+
+    func commitTranslate() {
+        if let (cg, rect) = renderFinalSelection() {
+            onOutcome(.translate(cg, rect))
         }
     }
 
@@ -686,6 +701,7 @@ private final class UnifiedCaptureOverlayWindow: NSWindow {
             menu.addItem(.separator())
 
             menu.addItem(makeItem("离线 OCR 识字 / 二维码", action: #selector(ctxOCR)))
+            menu.addItem(makeItem("截图翻译（文本 / 图片覆盖模式）", action: #selector(ctxTranslate)))
             menu.addItem(makeItem("Vision 一键抠图（去背景）", action: #selector(ctxRemoveBG)))
             menu.addItem(makeItem("敏感信息一键自动打码", action: #selector(ctxAutoRedact)))
             menu.addItem(makeItem("进入完整美化与水印工作台...", action: #selector(ctxOpenStudio)))
@@ -751,6 +767,7 @@ private final class UnifiedCaptureOverlayWindow: NSWindow {
     @objc private func ctxPin() { controller.commitPin() }
     @objc private func ctxShare() { controller.commitShare() }
     @objc private func ctxOCR() { controller.commitOCR() }
+    @objc private func ctxTranslate() { controller.commitTranslate() }
     @objc private func ctxRemoveBG() { controller.commitRemoveBackground() }
     @objc private func ctxAutoRedact() { controller.runAutoRedact() }
     @objc private func ctxOpenStudio() { controller.commitOpenStudio() }
@@ -846,11 +863,107 @@ private final class UnifiedCaptureOverlayWindow: NSWindow {
             case "z": controller.activeTool = .zoomLoupe; return
             case "k": controller.activeTool = .sticker; return
             case "x": controller.activeTool = .smartErase; return
+            case "u": controller.activeTool = .ruler; return
             default: break
             }
         }
 
         super.keyDown(with: event)
+    }
+}
+
+// MARK: - 1Capture Flat-Dark Crisp Pro Toolbar Components (No Glass on Capture Buttons)
+
+private struct OneCaptureBarSurface: ViewModifier {
+    var cornerRadius: CGFloat = 10
+
+    func body(content: Content) -> some View {
+        content
+            .background(
+                RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+                    .fill(Color(red: 0.11, green: 0.12, blue: 0.14).opacity(0.95))
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+                    .strokeBorder(Color.white.opacity(0.14), lineWidth: 0.9)
+            )
+            .shadow(color: Color.black.opacity(0.42), radius: 14, y: 6)
+    }
+}
+
+private extension View {
+    func oneCaptureBarSurface(cornerRadius: CGFloat = 10) -> some View {
+        modifier(OneCaptureBarSurface(cornerRadius: cornerRadius))
+    }
+}
+
+private struct OneCaptureIconBtn: View {
+    let icon: String
+    let isActive: Bool
+    var activeColor: Color = Color(red: 0.16, green: 0.52, blue: 0.98)
+    var isDisabled: Bool = false
+    let helpText: String
+    let action: () -> Void
+
+    @State private var isHovered: Bool = false
+
+    var body: some View {
+        Button(action: action) {
+            Image(systemName: icon)
+                .font(.system(size: 13, weight: .medium))
+                .foregroundStyle(isDisabled ? Color.white.opacity(0.28) : (isActive ? Color.white : Color.white.opacity(0.88)))
+                .frame(width: 28, height: 26)
+                .background(
+                    RoundedRectangle(cornerRadius: 6, style: .continuous)
+                        .fill(
+                            isActive
+                                ? activeColor
+                                : (isHovered && !isDisabled ? Color.white.opacity(0.14) : Color.clear)
+                        )
+                )
+        }
+        .buttonStyle(.plain)
+        .disabled(isDisabled)
+        .onHover { isHovered = $0 }
+        .help(helpText)
+    }
+}
+
+private struct OneCaptureActionBtn: View {
+    let title: String?
+    let icon: String
+    var isProminent: Bool = false
+    var prominentColor: Color = Color(red: 0.16, green: 0.52, blue: 0.98)
+    let helpText: String
+    let action: () -> Void
+
+    @State private var isHovered: Bool = false
+
+    var body: some View {
+        Button(action: action) {
+            HStack(spacing: 4) {
+                Image(systemName: icon)
+                    .font(.system(size: 12, weight: .semibold))
+                if let title {
+                    Text(title)
+                        .font(.system(size: 11.5, weight: .medium))
+                }
+            }
+            .foregroundStyle(isProminent ? Color.white : Color.white.opacity(0.9))
+            .padding(.horizontal, title == nil ? 7 : 9)
+            .frame(height: 26)
+            .background(
+                RoundedRectangle(cornerRadius: 6, style: .continuous)
+                    .fill(
+                        isProminent
+                            ? (isHovered ? prominentColor.opacity(0.88) : prominentColor)
+                            : (isHovered ? Color.white.opacity(0.14) : Color.white.opacity(0.06))
+                    )
+            )
+        }
+        .buttonStyle(.plain)
+        .onHover { isHovered = $0 }
+        .help(helpText)
     }
 }
 
@@ -894,7 +1007,7 @@ private struct UnifiedCaptureOverlayView: View {
                                 .position(x: rect.midX, y: rect.midY)
                         )
 
-                    // Live 15-tool inline annotation canvas
+                    // Live 16-tool inline annotation canvas
                     if controller.lockedSelection != nil && (!controller.elements.isEmpty || controller.activeDraft != nil) {
                         let croppedForLoupe = controller.cropSnapshot(rect: rect)
                         Canvas { ctx, size in
@@ -930,17 +1043,23 @@ private struct UnifiedCaptureOverlayView: View {
                         }
                     }
 
-                    // Size, Aspect Ratio & Status Badge above selection
+                    // 1Capture Crisp Dark Size, Aspect Ratio & Status Badge above selection
                     HStack(spacing: 8) {
                         Text("\(Int(rect.width)) × \(Int(rect.height))")
                             .font(.system(size: 11.5, weight: .semibold, design: .monospaced))
+                            .foregroundStyle(.white)
                         Text("·  \(controller.sampledHex)")
                             .font(.system(size: 11, design: .monospaced))
-                            .foregroundStyle(.secondary)
+                            .foregroundStyle(.white.opacity(0.68))
                         if controller.aspectPreset != .free {
                             Text(controller.aspectPreset.rawValue)
                                 .font(.system(size: 10.5, weight: .bold))
                                 .foregroundStyle(.cyan)
+                        }
+                        if controller.inlineBackdrop != .none {
+                            Text("衬底:\(controller.inlineBackdrop.rawValue)")
+                                .font(.system(size: 10.5, weight: .bold))
+                                .foregroundStyle(.orange)
                         }
                         if let hint = controller.statusHint {
                             Text(hint)
@@ -948,26 +1067,26 @@ private struct UnifiedCaptureOverlayView: View {
                                 .foregroundStyle(.cyan)
                         }
                     }
-                    .padding(.horizontal, 11)
+                    .padding(.horizontal, 10)
                     .padding(.vertical, 5)
-                    .prismClearGlassCapsule()
+                    .oneCaptureBarSurface(cornerRadius: 8)
                     .position(
                         x: min(max(rect.midX, 170), geo.size.width - 170),
                         y: max(rect.minY - 22, 28)
                     )
 
-                    // 1Capture Exact Two-Tier Attached Floating Liquid Glass Toolbar
+                    // 1Capture Exact Flat-Dark Crisp Attached Toolbars (No Glass on Capture Buttons)
                     if controller.lockedSelection != nil {
                         attachedOneCaptureToolbar(for: rect, canvasSize: geo.size)
                             .position(
-                                x: min(max(rect.midX, 430), geo.size.width - 430),
+                                x: min(max(rect.midX, 450), geo.size.width - 450),
                                 y: min(rect.maxY + 72, geo.size.height - 76)
                             )
                     }
                 }
 
-                // Live 5x Pixel Magnifier Loupe while selecting
-                if controller.lockedSelection == nil {
+                // Live 5x Pixel Magnifier Loupe while selecting (toggleable in Settings)
+                if controller.lockedSelection == nil && PrismSettings.shared.showCaptureMagnifierLoupe {
                     pixelMagnifierLoupe
                         .position(
                             x: controller.hoverPoint.x + 86 < geo.size.width ? controller.hoverPoint.x + 86 : controller.hoverPoint.x - 86,
@@ -976,14 +1095,14 @@ private struct UnifiedCaptureOverlayView: View {
                         .allowsHitTesting(false)
                 }
 
-                // Top Hint Capsule
+                // Top Window Control Bar (ONLY window top bar keeps native Liquid Glass effect)
                 topHintCapsule
                     .position(x: geo.size.width / 2, y: 30)
 
                 // 1Capture Signature Bottom-Left Shortcut Guide (collapsible via Right-Click)
                 if controller.showShortcutTips {
                     bottomLeftShortcutGuide
-                        .position(x: 158, y: geo.size.height - 62)
+                        .position(x: 168, y: geo.size.height - 62)
                         .allowsHitTesting(false)
                 }
             }
@@ -1007,7 +1126,7 @@ private struct UnifiedCaptureOverlayView: View {
         .ignoresSafeArea()
     }
 
-    // MARK: - Gesture State Machine (8-Handle Resize, Move, 15-Tool Inline Drawing, Option+Drag Duplicate)
+    // MARK: - Gesture State Machine (8-Handle Resize, Move, 16-Tool Inline Drawing, Option+Drag Duplicate)
 
     private func handleDragChanged(_ value: DragGesture.Value, canvasSize: CGSize) {
         if let locked = controller.lockedSelection {
@@ -1074,8 +1193,8 @@ private struct UnifiedCaptureOverlayView: View {
                 // 3. Draw with active inline annotation tool
                 let normStart = normalizeToRect(value.startLocation, rect: locked)
                 var normEnd = normalizeToRect(value.location, rect: locked)
-                // Hold Shift to constrain straight horizontal/vertical line or square
-                if NSEvent.modifierFlags.contains(.shift) && (controller.activeTool == .line || controller.activeTool == .arrow) {
+                // Hold Shift to constrain straight horizontal/vertical line/arrow/ruler
+                if NSEvent.modifierFlags.contains(.shift) && (controller.activeTool == .line || controller.activeTool == .arrow || controller.activeTool == .ruler) {
                     if abs(normEnd.x - normStart.x) > abs(normEnd.y - normStart.y) {
                         normEnd.y = normStart.y
                     } else {
@@ -1156,153 +1275,170 @@ private struct UnifiedCaptureOverlayView: View {
         }
     }
 
-    // MARK: - 1Capture Two-Tier Attached Liquid Glass Toolbar
+    // MARK: - 1Capture Flat-Dark Crisp Attached Toolbars (Zero Glass)
 
     private func attachedOneCaptureToolbar(for rect: CGRect, canvasSize: CGSize) -> some View {
         VStack(spacing: 6) {
-            // Tier 1: Primary 15-Tool Strip + Undo/Redo + Auto-Redact
-            GlassEffectContainer(spacing: 4) {
-                HStack(spacing: 4) {
-                    ForEach(CaptureInlineTool.allCases) { tool in
-                        Button {
-                            controller.activeTool = tool
-                        } label: {
-                            Image(systemName: tool.icon)
-                                .frame(width: 20, height: 19)
-                        }
-                        .buttonStyle(.glass)
-                        .tint(controller.activeTool == tool ? .accentColor : nil)
-                        .help(tool.rawValue)
+            // Tier 1: Primary 16-Tool Strip + Auto-Redact + Undo/Redo
+            HStack(spacing: 2) {
+                ForEach(CaptureInlineTool.allCases) { tool in
+                    OneCaptureIconBtn(
+                        icon: tool.icon,
+                        isActive: controller.activeTool == tool,
+                        helpText: tool.rawValue
+                    ) {
+                        controller.activeTool = tool
                     }
-
-                    Divider().frame(height: 16)
-
-                    Button {
-                        controller.runAutoRedact()
-                    } label: {
-                        Image(systemName: "shield.lefthalf.filled")
-                    }
-                    .buttonStyle(.glass)
-                    .disabled(controller.isRedacting)
-                    .help("Vision OCR 敏感信息一键自动打码")
-
-                    Button {
-                        controller.undo()
-                    } label: {
-                        Image(systemName: "arrow.uturn.backward")
-                    }
-                    .buttonStyle(.glass)
-                    .disabled(controller.elements.isEmpty)
-                    .help("撤销 (⌘Z)")
-
-                    Button {
-                        controller.redo()
-                    } label: {
-                        Image(systemName: "arrow.uturn.forward")
-                    }
-                    .buttonStyle(.glass)
-                    .disabled(controller.redoStack.isEmpty)
-                    .help("重做 (⌘⇧Z)")
                 }
-                .controlSize(.small)
-            }
 
-            // Tier 2: Dynamic Secondary Tool Options Bar (1Capture signature sub-toolbar)
+                Rectangle()
+                    .fill(Color.white.opacity(0.16))
+                    .frame(width: 1, height: 16)
+                    .padding(.horizontal, 4)
+
+                OneCaptureIconBtn(
+                    icon: "shield.lefthalf.filled",
+                    isActive: controller.isRedacting,
+                    isDisabled: controller.isRedacting,
+                    helpText: "Vision OCR 敏感信息一键自动打码"
+                ) {
+                    controller.runAutoRedact()
+                }
+
+                OneCaptureIconBtn(
+                    icon: "arrow.uturn.backward",
+                    isActive: false,
+                    isDisabled: controller.elements.isEmpty,
+                    helpText: "撤销 (⌘Z)"
+                ) {
+                    controller.undo()
+                }
+
+                OneCaptureIconBtn(
+                    icon: "arrow.uturn.forward",
+                    isActive: false,
+                    isDisabled: controller.redoStack.isEmpty,
+                    helpText: "重做 (⌘⇧Z)"
+                ) {
+                    controller.redo()
+                }
+            }
+            .padding(.horizontal, 6)
+            .padding(.vertical, 5)
+            .oneCaptureBarSurface(cornerRadius: 10)
+
+            // Tier 2: Dynamic Secondary Tool Options Bar (1Capture flat-dark sub-toolbar)
             secondaryOptionsBar
 
-            // Tier 3: Main Output & Workflow Action Row
-            GlassEffectContainer(spacing: 5) {
-                HStack(spacing: 5) {
-                    Button {
-                        controller.commitOpenStudio()
-                    } label: {
-                        Label("美化/水印", systemImage: "sparkles.rectangle.stack")
+            // Tier 3: Main Output & Workflow Action Row (1Capture crisp dark buttons)
+            HStack(spacing: 4) {
+                Menu {
+                    Button("打开完整美化与水印工作台...") { controller.commitOpenStudio() }
+                    Divider()
+                    ForEach(BackdropPreset.allCases) { preset in
+                        Button(controller.inlineBackdrop == preset ? "✓ 快捷衬底：\(preset.rawValue)" : "快捷衬底：\(preset.rawValue)") {
+                            controller.inlineBackdrop = preset
+                            controller.statusHint = preset == .none ? "已关闭快捷衬底" : "已启用 \(preset.rawValue) 衬底"
+                        }
                     }
-
-                    Menu {
-                        Button("纵向滚动长截图") { controller.commitScroll(direction: .vertical) }
-                        Button("横向滚动长截图") { controller.commitScroll(direction: .horizontal) }
-                    } label: {
-                        Label("长截图", systemImage: "scroll.fill")
+                } label: {
+                    HStack(spacing: 4) {
+                        Image(systemName: "sparkles.rectangle.stack").font(.system(size: 12, weight: .semibold))
+                        Text("美化").font(.system(size: 11.5, weight: .medium))
                     }
-                    .menuStyle(.borderlessButton)
+                    .foregroundStyle(controller.inlineBackdrop != .none ? Color.cyan : Color.white.opacity(0.9))
                     .padding(.horizontal, 8)
-                    .padding(.vertical, 4)
-                    .prismClearGlassCapsule()
-
-                    Button {
-                        controller.commitRecord(asGIF: false)
-                    } label: {
-                        Label("录视频", systemImage: "record.circle")
-                    }
-
-                    Button {
-                        controller.commitRecord(asGIF: true)
-                    } label: {
-                        Label("录 GIF", systemImage: "photo.stack")
-                    }
-
-                    Button {
-                        controller.commitOCR()
-                    } label: {
-                        Label("OCR", systemImage: "text.viewfinder")
-                    }
-
-                    Button {
-                        controller.commitRemoveBackground()
-                    } label: {
-                        Label("抠图", systemImage: "person.and.background.dotted")
-                    }
-
-                    Button {
-                        controller.commitPin()
-                    } label: {
-                        Label("贴图", systemImage: "pin.fill")
-                    }
-
-                    Button {
-                        controller.commitShare()
-                    } label: {
-                        Image(systemName: "square.and.arrow.up")
-                    }
-                    .help("AirDrop / 系统分享")
-
-                    Button {
-                        controller.copyAndRetain()
-                    } label: {
-                        Image(systemName: "doc.on.doc")
-                    }
-                    .help("复制并保留编辑状态 (⌘C)")
-
-                    Menu {
-                        Button("保存为 PNG (⌘S)") { controller.commitSave(format: .png) }
-                        Button("保存为 JPEG") { controller.commitSave(format: .jpeg) }
-                        Button("保存为 WebP") { controller.commitSave(format: .webp) }
-                    } label: {
-                        Image(systemName: "square.and.arrow.down")
-                            .padding(.horizontal, 6)
-                            .padding(.vertical, 4)
-                    }
-                    .menuStyle(.borderlessButton)
-                    .prismClearGlassCapsule()
-                    .help("保存为 PNG / JPEG / WebP")
-
-                    Button {
-                        controller.commitCopy()
-                    } label: {
-                        Label("复制", systemImage: "checkmark")
-                    }
-                    .buttonStyle(.glassProminent)
-
-                    Button {
-                        controller.onOutcome(.cancelled)
-                    } label: {
-                        Image(systemName: "xmark")
-                    }
+                    .frame(height: 26)
+                    .background(RoundedRectangle(cornerRadius: 6).fill(Color.white.opacity(0.06)))
                 }
-                .buttonStyle(.glass)
-                .controlSize(.small)
+                .menuStyle(.borderlessButton)
+                .fixedSize()
+
+                Menu {
+                    Button("纵向滚动长截图") { controller.commitScroll(direction: .vertical) }
+                    Button("横向滚动长截图") { controller.commitScroll(direction: .horizontal) }
+                } label: {
+                    HStack(spacing: 4) {
+                        Image(systemName: "scroll.fill").font(.system(size: 12, weight: .semibold))
+                        Text("长截图").font(.system(size: 11.5, weight: .medium))
+                    }
+                    .foregroundStyle(Color.white.opacity(0.9))
+                    .padding(.horizontal, 8)
+                    .frame(height: 26)
+                    .background(RoundedRectangle(cornerRadius: 6).fill(Color.white.opacity(0.06)))
+                }
+                .menuStyle(.borderlessButton)
+                .fixedSize()
+
+                OneCaptureActionBtn(title: "录屏", icon: "record.circle", helpText: "录制此区域为 MP4 视频") {
+                    controller.commitRecord(asGIF: false)
+                }
+
+                OneCaptureActionBtn(title: "GIF", icon: "photo.stack", helpText: "录制此区域为 GIF 动图") {
+                    controller.commitRecord(asGIF: true)
+                }
+
+                OneCaptureActionBtn(title: "OCR", icon: "text.viewfinder", helpText: "离线 OCR 识字与二维码") {
+                    controller.commitOCR()
+                }
+
+                OneCaptureActionBtn(title: "翻译", icon: "translate", helpText: "截图翻译（双语文本 / 图片覆盖模式）") {
+                    controller.commitTranslate()
+                }
+
+                OneCaptureActionBtn(title: "抠图", icon: "person.and.background.dotted", helpText: "Vision 一键去背景") {
+                    controller.commitRemoveBackground()
+                }
+
+                OneCaptureActionBtn(title: "贴图", icon: "pin.fill", helpText: "置顶贴图到桌面") {
+                    controller.commitPin()
+                }
+
+                Rectangle()
+                    .fill(Color.white.opacity(0.16))
+                    .frame(width: 1, height: 16)
+                    .padding(.horizontal, 2)
+
+                OneCaptureActionBtn(title: nil, icon: "square.and.arrow.up", helpText: "AirDrop / 系统分享") {
+                    controller.commitShare()
+                }
+
+                OneCaptureActionBtn(title: nil, icon: "doc.on.doc", helpText: "复制并保留编辑状态 (⌘C)") {
+                    controller.copyAndRetain()
+                }
+
+                Menu {
+                    Button("保存为 PNG (⌘S)") { controller.commitSave(format: .png) }
+                    Button("保存为 JPEG") { controller.commitSave(format: .jpeg) }
+                    Button("保存为 WebP") { controller.commitSave(format: .webp) }
+                } label: {
+                    Image(systemName: "square.and.arrow.down")
+                        .font(.system(size: 12, weight: .semibold))
+                        .foregroundStyle(Color.white.opacity(0.9))
+                        .frame(width: 28, height: 26)
+                        .background(RoundedRectangle(cornerRadius: 6).fill(Color.white.opacity(0.06)))
+                }
+                .menuStyle(.borderlessButton)
+                .fixedSize()
+                .help("保存为 PNG / JPEG / WebP")
+
+                OneCaptureActionBtn(
+                    title: "复制",
+                    icon: "checkmark",
+                    isProminent: true,
+                    prominentColor: Color(red: 0.16, green: 0.52, blue: 0.98),
+                    helpText: "复制并完成 (↩)"
+                ) {
+                    controller.commitCopy()
+                }
+
+                OneCaptureActionBtn(title: nil, icon: "xmark", helpText: "取消 (Esc)") {
+                    controller.onOutcome(.cancelled)
+                }
             }
+            .padding(.horizontal, 6)
+            .padding(.vertical, 5)
+            .oneCaptureBarSurface(cornerRadius: 10)
         }
     }
 
@@ -1325,13 +1461,16 @@ private struct UnifiedCaptureOverlayView: View {
                 }
             }
 
-            Divider().frame(height: 14)
+            Rectangle()
+                .fill(Color.white.opacity(0.16))
+                .frame(width: 1, height: 14)
 
             // Line Width / Size
             HStack(spacing: 4) {
-                Image(systemName: "lineweight").font(.caption2).foregroundStyle(.secondary)
+                Image(systemName: "lineweight").font(.caption2).foregroundStyle(.white.opacity(0.65))
                 Slider(value: $controller.lineWidth, in: 2...12, step: 0.5)
                     .frame(width: 72)
+                    .tint(Color(red: 0.16, green: 0.52, blue: 0.98))
             }
 
             // Tool-specific contextual controls
@@ -1378,24 +1517,28 @@ private struct UnifiedCaptureOverlayView: View {
                         .padding(2)
                         .background(
                             RoundedRectangle(cornerRadius: 5)
-                                .fill(controller.selectedSticker == emoji ? Color.accentColor.opacity(0.35) : .clear)
+                                .fill(controller.selectedSticker == emoji ? Color(red: 0.16, green: 0.52, blue: 0.98).opacity(0.6) : .clear)
                         )
                     }
                 }
 
+            case .ruler:
+                Text("拖拽测量两点像素距离（按住 Shift 水平/垂直锁定）")
+                    .font(.caption2)
+                    .foregroundStyle(.white.opacity(0.75))
+
             case .select:
                 if controller.selectedElementID != nil {
-                    Button("复制对象") { controller.duplicateSelectedElement() }
-                        .buttonStyle(.glass)
-                        .controlSize(.mini)
-                    Button("删除选中") { controller.deleteSelectedElement() }
-                        .buttonStyle(.glass)
-                        .tint(.red)
-                        .controlSize(.mini)
+                    OneCaptureActionBtn(title: "复制对象", icon: "plus.square.on.square", helpText: "复制选中标注") {
+                        controller.duplicateSelectedElement()
+                    }
+                    OneCaptureActionBtn(title: "删除选中", icon: "trash", isProminent: true, prominentColor: .red, helpText: "删除选中标注 (⌫)") {
+                        controller.deleteSelectedElement()
+                    }
                 } else {
                     Text("拖拽选区移动 · 拖四角缩放 · 右键打开完整菜单")
                         .font(.caption2)
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(.white.opacity(0.72))
                 }
 
             default:
@@ -1404,9 +1547,10 @@ private struct UnifiedCaptureOverlayView: View {
         }
         .padding(.horizontal, 12)
         .padding(.vertical, 6)
-        .prismClearGlassCapsule()
+        .oneCaptureBarSurface(cornerRadius: 9)
     }
 
+    /// Top Window Control Bar — ONLY window top controls retain native macOS 26 Liquid Glass!
     private var topHintCapsule: some View {
         HStack(spacing: 10) {
             Label("拖拽框选 / 单击吸附窗口 / 右键完整菜单", systemImage: "viewfinder")
@@ -1449,16 +1593,13 @@ private struct UnifiedCaptureOverlayView: View {
         VStack(alignment: .leading, spacing: 3) {
             Text("右键画布打开完整菜单 · F 全屏 · ↩ 复制完成 · ⌘C 复制保留")
             Text("方向键 1px 微调 · Shift+方向键 10px · ⌥+方向键 调尺寸 · ⌥+拖 复制标注")
-            Text("快捷键：V 选择 · R 矩形 · E 椭圆 · A 箭头 · L 直线 · P 画笔 · H 荧光 · T 文字 · B 批注 · N 序号 · M 马赛克")
+            Text("快捷键：V 选择 · R 矩形 · E 椭圆 · A 箭头 · L 直线 · P 画笔 · H 荧光 · T 文字 · B 批注 · N 序号 · M 马赛克 · U 标尺")
         }
         .font(.system(size: 10, design: .monospaced))
         .foregroundStyle(.white.opacity(0.88))
         .padding(.horizontal, 12)
         .padding(.vertical, 8)
-        .background(
-            RoundedRectangle(cornerRadius: 12, style: .continuous)
-                .fill(.black.opacity(0.55))
-        )
+        .oneCaptureBarSurface(cornerRadius: 10)
     }
 
     private var pixelMagnifierLoupe: some View {
@@ -1469,9 +1610,9 @@ private struct UnifiedCaptureOverlayView: View {
                         .interpolation(.none)
                         .resizable()
                         .frame(width: 96, height: 96)
-                        .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+                        .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
                 } else {
-                    RoundedRectangle(cornerRadius: 12).fill(.black.opacity(0.6)).frame(width: 96, height: 96)
+                    RoundedRectangle(cornerRadius: 8).fill(.black.opacity(0.7)).frame(width: 96, height: 96)
                 }
 
                 Rectangle()
@@ -1479,20 +1620,21 @@ private struct UnifiedCaptureOverlayView: View {
                     .frame(width: 8, height: 8)
             }
             .overlay(
-                RoundedRectangle(cornerRadius: 12, style: .continuous)
-                    .strokeBorder(.white.opacity(0.5), lineWidth: 1.5)
+                RoundedRectangle(cornerRadius: 8, style: .continuous)
+                    .strokeBorder(.white.opacity(0.35), lineWidth: 1)
             )
 
             VStack(spacing: 1) {
                 Text(controller.sampledHex)
                     .font(.system(size: 11, weight: .bold, design: .monospaced))
+                    .foregroundStyle(.white)
                 Text("RGB \(controller.sampledRGB)")
                     .font(.system(size: 9.5, design: .monospaced))
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(.white.opacity(0.68))
             }
         }
-        .padding(8)
-        .prismGlassCard(cornerRadius: 16)
+        .padding(7)
+        .oneCaptureBarSurface(cornerRadius: 12)
     }
 
     // MARK: - Geometry Helpers
@@ -1704,6 +1846,9 @@ private struct DragDropShelfView: View {
                                     NSPasteboard.general.setString(res.fullText, forType: .string)
                                 }
                             }
+                        }
+                        Button("截图翻译（文本 / 图片覆盖模式）") {
+                            ScreenshotTranslationCoordinator.shared.translateAndPresent(cgImage: item.cgImage)
                         }
                         Button("Vision 一键抠图（去背景）") {
                             Task { @MainActor in

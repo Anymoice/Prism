@@ -181,4 +181,10 @@ final class PrismCoreTests: XCTestCase {
         service.clearPasteStack()
         XCTAssertTrue(service.pasteStack.isEmpty)
     }
+
+    func testScreenshotTranslationGTXParser() {
+        let json = #"[[["你好世界","Hello world",null,null,10],["测试完成","Test done",null,null,10]],null,"en"]"#
+        let parsed = ScreenshotTranslationEngine.parseGTXResponse(Data(json.utf8))
+        XCTAssertEqual(parsed, "你好世界测试完成")
+    }
 }

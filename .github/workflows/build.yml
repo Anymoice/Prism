@@ -150,13 +150,13 @@ jobs:
         run: |
           TAG_NAME="${GITHUB_REF_NAME}"
           if [[ "$TAG_NAME" != v* ]]; then
-            TAG_NAME="v0.5.0"
+            TAG_NAME="v0.6.0"
           fi
           if gh release view "$TAG_NAME" >/dev/null 2>&1; then
             gh release upload "$TAG_NAME" Prism.dmg Prism-macOS.zip --clobber
           else
             gh release create "$TAG_NAME" Prism.dmg Prism-macOS.zip \
-              --title "Prism ${TAG_NAME} — Full 1Capture UI/Tool Parity & Complete Right-Click Context Menus" \
-              --notes "Prism ${TAG_NAME}（全面对标 1Capture 截图 UI、15 项选区即时标注工具与全场景鼠标右键菜单）：1) 1Capture 双层浮动 Liquid Glass 工具条（主 15 工具条 + 动态二级参数栏 + 动作条），选区直接完成选择/移动/Option复制、矩形/椭圆(实线/虚线/填充)、箭头(经典/描边/双向)、直线(Shift对齐)、画笔、荧光笔、文字、批注气泡、指针序号、像素/炫彩/高斯模糊、聚光灯、局部放大镜、表情贴纸与智能消除；2) 8 控点拖拽缩放、方向键/Shift/Option 1px 精密微调、F 全屏、重截上次选区、PNG/JPEG/WebP 多格式导出与 AirDrop 分享；3) 全面补齐鼠标右键菜单：截图画布右键菜单、桌面置顶贴图右键菜单（圆角/直角、1px 描边、Vision 抠图、缩放/透明度预设、隐藏/关闭全部）、剪贴板文字渲染为贴图、收纳架卡片右键菜单、标注台画布右键菜单以及顶部菜单栏图标右键快捷菜单。"
+              --title "Prism ${TAG_NAME} — 1Capture Flat-Dark Capture Bar, Screenshot Translation, Pixel Ruler & Quick Beautify" \
+              --notes "Prism ${TAG_NAME}：1) 截图选区按钮与工具条彻底改版为 1Capture 紧凑深色扁平风格（仅窗口顶部控制条保留 Liquid Glass 玻璃效果），图标高对比、响应更利落；2) 新增 1Capture v1.13.0 同款「截图翻译」（支持图片覆盖模式与双语文本模式、自动语言检测、一键复制译文与贴图）；3) 新增像素标尺测量工具 (U 键，支持 Shift 水平/垂直吸附)；4) 选区动作条直接内置快捷美化渐变衬底切换；5) 设置页新增默认标注工具、5x 放大镜显隐、快门提示音开关、自定义文件名前缀与翻译目标语言配置。"
           fi
 

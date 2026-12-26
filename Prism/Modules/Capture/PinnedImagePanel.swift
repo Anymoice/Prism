@@ -388,6 +388,11 @@ private struct PinnedImageContentView: View {
             Divider()
 
             Button("离线 OCR 识别文字 / 二维码") { onOCR() }
+            Button("截图翻译（文本 / 图片覆盖模式）") {
+                if let cg = image.cgImage(forProposedRect: nil, context: nil, hints: nil) {
+                    ScreenshotTranslationCoordinator.shared.translateAndPresent(cgImage: cg)
+                }
+            }
             Button("Vision 一键去背景（透明贴图）") { onRemoveBackground() }
             Button("重新进入标注与美化工作台") { onAnnotate() }
             Button(showNoteEditor ? "隐藏快捷便签" : "添加 / 编辑快捷便签") {

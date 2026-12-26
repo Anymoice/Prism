@@ -144,6 +144,21 @@ public final class PrismSettings {
     public var defaultWatermarkText: String {
         didSet { defaults.set(defaultWatermarkText, forKey: Keys.watermarkText) }
     }
+    public var defaultCaptureTool: CaptureInlineTool {
+        didSet { defaults.set(defaultCaptureTool.rawValue, forKey: Keys.defaultCaptureTool) }
+    }
+    public var showCaptureMagnifierLoupe: Bool {
+        didSet { defaults.set(showCaptureMagnifierLoupe, forKey: Keys.showCaptureMagnifier) }
+    }
+    public var playCaptureShutterSound: Bool {
+        didSet { defaults.set(playCaptureShutterSound, forKey: Keys.playShutterSound) }
+    }
+    public var customScreenshotFilePrefix: String {
+        didSet { defaults.set(customScreenshotFilePrefix, forKey: Keys.screenshotFilePrefix) }
+    }
+    public var translationTargetLanguage: TranslationTargetLanguage {
+        didSet { defaults.set(translationTargetLanguage.rawValue, forKey: Keys.translationTargetLang) }
+    }
 
     // MARK: - Wellness & Break Reminder Preferences
 
@@ -213,6 +228,11 @@ public final class PrismSettings {
         static let doubleTapModifier = "prism.capture.doubleTapModifier"
         static let onePixelBorder = "prism.capture.onePixelBorder"
         static let watermarkText = "prism.capture.watermarkText"
+        static let defaultCaptureTool = "prism.capture.defaultTool"
+        static let showCaptureMagnifier = "prism.capture.showMagnifier"
+        static let playShutterSound = "prism.capture.playShutterSound"
+        static let screenshotFilePrefix = "prism.capture.filePrefix"
+        static let translationTargetLang = "prism.capture.translationTargetLang"
         static let microBreakInterval = "prism.wellness.microInterval"
         static let microBreakDuration = "prism.wellness.microDuration"
         static let macroBreakInterval = "prism.wellness.macroInterval"
@@ -257,6 +277,11 @@ public final class PrismSettings {
             Keys.doubleTapModifier: DoubleTapModifier.option.rawValue,
             Keys.onePixelBorder: false,
             Keys.watermarkText: "Captured with Prism",
+            Keys.defaultCaptureTool: CaptureInlineTool.select.rawValue,
+            Keys.showCaptureMagnifier: true,
+            Keys.playShutterSound: true,
+            Keys.screenshotFilePrefix: "Prism",
+            Keys.translationTargetLang: TranslationTargetLanguage.zhCN.rawValue,
             Keys.microBreakInterval: 20,
             Keys.microBreakDuration: 20,
             Keys.macroBreakInterval: 55,
@@ -297,6 +322,15 @@ public final class PrismSettings {
         ) ?? .option
         self.screenshotOnePixelBorder = defaults.bool(forKey: Keys.onePixelBorder)
         self.defaultWatermarkText = defaults.string(forKey: Keys.watermarkText) ?? "Captured with Prism"
+        self.defaultCaptureTool = CaptureInlineTool(
+            rawValue: defaults.string(forKey: Keys.defaultCaptureTool) ?? ""
+        ) ?? .select
+        self.showCaptureMagnifierLoupe = defaults.bool(forKey: Keys.showCaptureMagnifier)
+        self.playCaptureShutterSound = defaults.bool(forKey: Keys.playShutterSound)
+        self.customScreenshotFilePrefix = defaults.string(forKey: Keys.screenshotFilePrefix) ?? "Prism"
+        self.translationTargetLanguage = TranslationTargetLanguage(
+            rawValue: defaults.string(forKey: Keys.translationTargetLang) ?? ""
+        ) ?? .zhCN
         self.microBreakIntervalMinutes = defaults.integer(forKey: Keys.microBreakInterval)
         self.microBreakDurationSeconds = defaults.integer(forKey: Keys.microBreakDuration)
         self.macroBreakIntervalMinutes = defaults.integer(forKey: Keys.macroBreakInterval)
