@@ -59,7 +59,7 @@ public struct MouseScrollSettingsView: View {
                         .foregroundStyle(.orange)
                     Spacer()
                     Button("前往授权") {
-                        permissions.requestAccessibilityPrompt()
+                        permissions.requestAccessibilityIfNeeded(prompt: true)
                         permissions.openSystemSettingsPane("Privacy_Accessibility")
                     }
                     .buttonStyle(.glassProminent)
