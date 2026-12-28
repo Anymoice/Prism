@@ -58,7 +58,9 @@ public final class ScreenshotCoordinator {
 
         do {
             let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
-            guard let targetScreen = NSScreen.main ?? NSScreen.screens.first,
+            let mouseLoc = NSEvent.mouseLocation
+            let activeScreen = NSScreen.screens.first(where: { $0.frame.contains(mouseLoc) }) ?? NSScreen.main ?? NSScreen.screens.first
+            guard let targetScreen = activeScreen,
                   let scDisplay = matchSCDisplay(for: targetScreen, in: content.displays) else {
                 return
             }

@@ -5,6 +5,7 @@ import SwiftUI
 public struct WellnessDashboardView: View {
     private let wellness = WellnessCoordinator.shared
     @Bindable private var settings = PrismSettings.shared
+    @State private var showWeeklyChart: Bool = false
 
     public init() {}
 
@@ -35,6 +36,7 @@ public struct WellnessDashboardView: View {
         }
         .onAppear {
             wellness.reloadTodayStats()
+            wellness.reloadWeeklyStats()
         }
     }
 
@@ -43,7 +45,7 @@ public struct WellnessDashboardView: View {
             metricCard(
                 title: "今日活跃用屏",
                 value: WellnessCoordinator.formatDuration(wellness.todayTotalSeconds),
-                subtitle: "100% 本地离线统计 · 已自动剔除挂机闲置",
+                subtitle: "100% 本地离线统计 · 空闲/锁屏/睡眠自动暂停",
                 icon: "desktopcomputer",
                 tint: .cyan
             )
@@ -59,7 +61,7 @@ public struct WellnessDashboardView: View {
             metricCard(
                 title: "下次长休息放松",
                 value: String(format: "%02d:%02d", wellness.secondsUntilNextMacroBreak / 60, wellness.secondsUntilNextMacroBreak % 60),
-                subtitle: "录屏进行中会自动静默顺延",
+                subtitle: "录屏与全屏会议演示时自动顺延",
                 icon: "figure.walk",
                 tint: .indigo
             )
@@ -88,18 +90,39 @@ public struct WellnessDashboardView: View {
 
     private var hourlyChartCard: some View {
         VStack(alignment: .leading, spacing: 12) {
-            Text("今日分时段专注分布（分钟）")
-                .font(.headline)
-
-            Chart(wellness.todayHourly) { bucket in
-                BarMark(
-                    x: .value("小时", "\(bucket.hour)时"),
-                    y: .value("分钟", bucket.minutes)
-                )
-                .foregroundStyle(Color.cyan.gradient)
-                .cornerRadius(4)
+            HStack {
+                Text(showWeeklyChart ? "近 7 天用屏趋势（小时）" : "今日分时段专注分布（分钟）")
+                    .font(.headline)
+                Spacer()
+                Picker("", selection: $showWeeklyChart) {
+                    Text("日视图").tag(false)
+                    Text("周视图").tag(true)
+                }
+                .pickerStyle(.segmented)
+                .frame(width: 130)
             }
-            .frame(height: 190)
+
+            if showWeeklyChart {
+                Chart(wellness.weeklyDaily) { day in
+                    BarMark(
+                        x: .value("日期", day.shortLabel),
+                        y: .value("小时", day.hours)
+                    )
+                    .foregroundStyle(Color.indigo.gradient)
+                    .cornerRadius(5)
+                }
+                .frame(height: 190)
+            } else {
+                Chart(wellness.todayHourly) { bucket in
+                    BarMark(
+                        x: .value("小时", "\(bucket.hour)时"),
+                        y: .value("分钟", bucket.minutes)
+                    )
+                    .foregroundStyle(Color.cyan.gradient)
+                    .cornerRadius(4)
+                }
+                .frame(height: 190)
+            }
         }
         .padding(16)
         .frame(maxWidth: .infinity)

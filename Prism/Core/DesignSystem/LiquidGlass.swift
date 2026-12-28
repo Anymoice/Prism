@@ -125,38 +125,93 @@ public struct AppKitGlassSurface<Content: View>: NSViewRepresentable {
     }
 }
 
-// MARK: - SwiftUI Liquid Glass Ergonomic Modifiers (macOS 26+)
+// MARK: - SwiftUI Liquid Glass Ergonomic Modifiers (macOS 26+ with Accessibility Compliance)
+
+private struct AccessiblePrismGlassCardModifier: ViewModifier {
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
+    @Environment(\.colorSchemeContrast) private var contrast
+
+    let cornerRadius: CGFloat
+    let tint: Color?
+    let interactive: Bool
+
+    @ViewBuilder
+    func body(content: Content) -> some View {
+        let shape = RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+        if reduceTransparency || contrast == .increased {
+            content
+                .background(
+                    shape
+                        .fill(Color(nsColor: .windowBackgroundColor))
+                        .overlay(
+                            shape.strokeBorder(
+                                Color(nsColor: .separatorColor).opacity(contrast == .increased ? 0.9 : 0.5),
+                                lineWidth: contrast == .increased ? 1.5 : 1.0
+                            )
+                        )
+                )
+        } else {
+            let glass: Glass = {
+                var g: Glass = .regular
+                if let tint { g = g.tint(tint) }
+                if interactive { g = g.interactive() }
+                return g
+            }()
+            content.glassEffect(glass, in: shape)
+        }
+    }
+}
+
+private struct AccessiblePrismGlassCapsuleModifier: ViewModifier {
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
+    @Environment(\.colorSchemeContrast) private var contrast
+
+    let tint: Color?
+    let interactive: Bool
+
+    @ViewBuilder
+    func body(content: Content) -> some View {
+        if reduceTransparency || contrast == .increased {
+            content
+                .background(
+                    Capsule()
+                        .fill(Color(nsColor: .controlBackgroundColor))
+                        .overlay(
+                            Capsule().strokeBorder(
+                                Color(nsColor: .separatorColor).opacity(contrast == .increased ? 0.9 : 0.5),
+                                lineWidth: contrast == .increased ? 1.5 : 1.0
+                            )
+                        )
+                )
+        } else {
+            let glass: Glass = {
+                var g: Glass = .clear
+                if let tint { g = g.tint(tint) }
+                if interactive { g = g.interactive() }
+                return g
+            }()
+            content.glassEffect(glass, in: .capsule)
+        }
+    }
+}
 
 public extension View {
-    /// Applies native macOS 26 Liquid Glass rounded card material AFTER layout modifiers.
-    /// Never stack another `.prismGlassCard` inside this view (No Glass-on-Glass).
+    /// Applies native macOS 26 Liquid Glass rounded card material AFTER layout modifiers,
+    /// automatically respecting macOS "Reduce Transparency" and "Increase Contrast" settings.
     func prismGlassCard(
         cornerRadius: CGFloat = 16,
         tint: Color? = nil,
         interactive: Bool = false
     ) -> some View {
-        var glass: Glass = .regular
-        if let tint {
-            glass = glass.tint(tint)
-        }
-        if interactive {
-            glass = glass.interactive()
-        }
-        return self.glassEffect(glass, in: RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
+        modifier(AccessiblePrismGlassCardModifier(cornerRadius: cornerRadius, tint: tint, interactive: interactive))
     }
 
-    /// Applies lightweight `.clear` Liquid Glass capsule for HUD pills and floating toolbars.
+    /// Applies lightweight `.clear` Liquid Glass capsule for HUD pills and window top bars,
+    /// automatically respecting macOS "Reduce Transparency" and "Increase Contrast" settings.
     func prismClearGlassCapsule(
         tint: Color? = nil,
         interactive: Bool = false
     ) -> some View {
-        var glass: Glass = .clear
-        if let tint {
-            glass = glass.tint(tint)
-        }
-        if interactive {
-            glass = glass.interactive()
-        }
-        return self.glassEffect(glass, in: .capsule)
+        modifier(AccessiblePrismGlassCapsuleModifier(tint: tint, interactive: interactive))
     }
 }

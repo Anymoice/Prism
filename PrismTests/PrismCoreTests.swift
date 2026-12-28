@@ -187,4 +187,71 @@ final class PrismCoreTests: XCTestCase {
         let parsed = ScreenshotTranslationEngine.parseGTXResponse(Data(json.utf8))
         XCTAssertEqual(parsed, "你好世界测试完成")
     }
+
+    func testMouseScrollWheelVsTrackpadAndInversion() {
+        // Discrete mouse wheel has isContinuous == 0
+        XCTAssertTrue(MouseScrollMath.isDiscreteMouseWheel(isContinuous: 0, userData: 0))
+        // Trackpad / Magic Mouse has isContinuous == 1 -> must NOT be intercepted
+        XCTAssertFalse(MouseScrollMath.isDiscreteMouseWheel(isContinuous: 1, userData: 0))
+        // Synthetic Prism smooth events must NOT be re-intercepted
+        XCTAssertFalse(MouseScrollMath.isDiscreteMouseWheel(isContinuous: 0, userData: MouseScrollMath.syntheticEventTag))
+
+        var cfg = MouseScrollConfigSnapshot(
+            isEnabled: true,
+            isPaused: false,
+            reverseVertical: true,
+            reverseHorizontal: false,
+            smoothEnabled: true,
+            stepSize: 40,
+            speed: 1.0,
+            inertiaDuration: 0.25,
+            excludedBundleIDs: ["com.apple.Terminal"],
+            currentFrontBundleID: "com.apple.Safari"
+        )
+        let imp = MouseScrollMath.computeImpulse(rawDeltaY: 1.0, rawDeltaX: 2.0, config: cfg)
+        XCTAssertEqual(imp?.dy ?? 0, -40.0, accuracy: 0.01)
+        XCTAssertEqual(imp?.dx ?? 0, 80.0, accuracy: 0.01)
+
+        // Excluded app returns nil (passthrough)
+        cfg.currentFrontBundleID = "com.apple.Terminal"
+        XCTAssertNil(MouseScrollMath.computeImpulse(rawDeltaY: 1.0, rawDeltaX: 0, config: cfg))
+    }
+
+    func testPrismLocalCryptoAESGCMRoundTrip() {
+        let key = PrismLocalCrypto.loadOrCreateKey()
+        let secret = "Prism 本地 AES-256-GCM 剪贴板加密测试 123456"
+        let encrypted = PrismLocalCrypto.encrypt(secret, using: key)
+        XCTAssertTrue(PrismLocalCrypto.isEncrypted(encrypted))
+        XCTAssertNotEqual(encrypted, secret)
+        XCTAssertEqual(PrismLocalCrypto.decrypt(encrypted, using: key), secret)
+        // Legacy unencrypted text passes through safely
+        XCTAssertEqual(PrismLocalCrypto.decrypt("plain legacy text", using: key), "plain legacy text")
+    }
+
+    func testArchiveSecurityGuardBlocksPathTraversalAndZipBomb() {
+        XCTAssertThrowsError(
+            try ArchiveEngine.validateEntriesSecurity(
+                entries: [("../etc/passwd", 1024, false)],
+                compressedArchiveBytes: 512
+            )
+        )
+        XCTAssertThrowsError(
+            try ArchiveEngine.validateEntriesSecurity(
+                entries: [("/Users/victim/.ssh/authorized_keys", 256, false)],
+                compressedArchiveBytes: 128
+            )
+        )
+        XCTAssertThrowsError(
+            try ArchiveEngine.validateEntriesSecurity(
+                entries: [("bomb.bin", 500 * 1024 * 1024, false)],
+                compressedArchiveBytes: 100 * 1024 // 5000x ratio
+            )
+        )
+        XCTAssertNoThrow(
+            try ArchiveEngine.validateEntriesSecurity(
+                entries: [("Project/README.md", 2048, false), ("Project/main.swift", 4096, false)],
+                compressedArchiveBytes: 2000
+            )
+        )
+    }
 }

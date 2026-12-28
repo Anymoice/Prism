@@ -55,6 +55,33 @@ public final class PrismSettings {
     public var isWellnessEnabled: Bool {
         didSet { defaults.set(isWellnessEnabled, forKey: Keys.wellnessEnabled); onModuleToggle?() }
     }
+    public var isMouseScrollEnabled: Bool {
+        didSet { defaults.set(isMouseScrollEnabled, forKey: Keys.mouseScrollEnabled); onModuleToggle?() }
+    }
+
+    // MARK: - Mouse Wheel Enhancer Preferences (Mos-Style Independent CGEventTap)
+
+    public var mouseScrollReverseVertical: Bool {
+        didSet { defaults.set(mouseScrollReverseVertical, forKey: Keys.mouseReverseVertical) }
+    }
+    public var mouseScrollReverseHorizontal: Bool {
+        didSet { defaults.set(mouseScrollReverseHorizontal, forKey: Keys.mouseReverseHorizontal) }
+    }
+    public var mouseScrollSmoothEnabled: Bool {
+        didSet { defaults.set(mouseScrollSmoothEnabled, forKey: Keys.mouseSmoothEnabled) }
+    }
+    public var mouseScrollStepSize: Double {
+        didSet { defaults.set(mouseScrollStepSize, forKey: Keys.mouseStepSize) }
+    }
+    public var mouseScrollSpeed: Double {
+        didSet { defaults.set(mouseScrollSpeed, forKey: Keys.mouseSpeed) }
+    }
+    public var mouseScrollInertiaDuration: Double {
+        didSet { defaults.set(mouseScrollInertiaDuration, forKey: Keys.mouseInertiaDuration) }
+    }
+    public var mouseScrollExcludedBundleIDs: [String] {
+        didSet { defaults.set(mouseScrollExcludedBundleIDs, forKey: Keys.mouseExcludedBundleIDs) }
+    }
 
     // MARK: - Onboarding & File Takeover
 
@@ -76,12 +103,25 @@ public final class PrismSettings {
     public var clipboardMaxItems: Int {
         didSet { defaults.set(clipboardMaxItems, forKey: Keys.clipboardMaxItems) }
     }
+    public var clipboardLocalEncryptionEnabled: Bool {
+        didSet { defaults.set(clipboardLocalEncryptionEnabled, forKey: Keys.clipboardLocalEncryption) }
+    }
     public var ignoredClipboardBundleIDs: [String] {
         didSet { defaults.set(ignoredClipboardBundleIDs, forKey: Keys.ignoredBundleIDs) }
     }
 
     // MARK: - Recorder Preferences
 
+    public enum RecorderVideoCodec: String, CaseIterable, Identifiable, Sendable {
+        case hevc = "HEVC (H.265)"
+        case h264 = "H.264 (高兼容)"
+
+        public var id: String { rawValue }
+    }
+
+    public var recorderCodec: RecorderVideoCodec {
+        didSet { defaults.set(recorderCodec.rawValue, forKey: Keys.recorderCodec) }
+    }
     public var recorderFPS: Int {
         didSet { defaults.set(recorderFPS, forKey: Keys.recorderFPS) }
     }
@@ -177,6 +217,16 @@ public final class PrismSettings {
     public var strictBreakMode: Bool {
         didSet { defaults.set(strictBreakMode, forKey: Keys.strictBreakMode) }
     }
+    public var autoDeferBreaksDuringMeetings: Bool {
+        didSet { defaults.set(autoDeferBreaksDuringMeetings, forKey: Keys.autoDeferMeetings) }
+    }
+    public var appDailyLimitMinutes: [String: Int] {
+        didSet {
+            if let data = try? JSONEncoder().encode(appDailyLimitMinutes) {
+                defaults.set(data, forKey: Keys.appDailyLimits)
+            }
+        }
+    }
     public var idleThresholdSeconds: Int {
         didSet { defaults.set(idleThresholdSeconds, forKey: Keys.idleThreshold) }
     }
@@ -208,12 +258,22 @@ public final class PrismSettings {
         static let imageViewerEnabled = "prism.module.imageViewer"
         static let pdfToolkitEnabled = "prism.module.pdfToolkit"
         static let wellnessEnabled = "prism.module.wellness"
+        static let mouseScrollEnabled = "prism.module.mouseScroll"
+        static let mouseReverseVertical = "prism.mouseScroll.reverseVertical"
+        static let mouseReverseHorizontal = "prism.mouseScroll.reverseHorizontal"
+        static let mouseSmoothEnabled = "prism.mouseScroll.smoothEnabled"
+        static let mouseStepSize = "prism.mouseScroll.stepSize"
+        static let mouseSpeed = "prism.mouseScroll.speed"
+        static let mouseInertiaDuration = "prism.mouseScroll.inertiaDuration"
+        static let mouseExcludedBundleIDs = "prism.mouseScroll.excludedBundleIDs"
         static let completedOnboarding = "prism.onboarding.completed"
         static let archiveAction = "prism.archive.doubleClickAction"
         static let stripMacMetadata = "prism.archive.stripMacMetadata"
         static let clipboardRetentionDays = "prism.clipboard.retentionDays"
         static let clipboardMaxItems = "prism.clipboard.maxItems"
+        static let clipboardLocalEncryption = "prism.clipboard.localEncryption"
         static let ignoredBundleIDs = "prism.clipboard.ignoredBundleIDs"
+        static let recorderCodec = "prism.recorder.codec"
         static let recorderFPS = "prism.recorder.fps"
         static let recordSystemAudio = "prism.recorder.systemAudio"
         static let recordMicrophone = "prism.recorder.microphone"
@@ -238,6 +298,8 @@ public final class PrismSettings {
         static let macroBreakInterval = "prism.wellness.macroInterval"
         static let macroBreakDuration = "prism.wellness.macroDuration"
         static let strictBreakMode = "prism.wellness.strictMode"
+        static let autoDeferMeetings = "prism.wellness.autoDeferMeetings"
+        static let appDailyLimits = "prism.wellness.appDailyLimits"
         static let idleThreshold = "prism.wellness.idleThreshold"
         static let saveDirectory = "prism.general.saveDirectory"
     }
@@ -252,17 +314,27 @@ public final class PrismSettings {
             Keys.imageViewerEnabled: true,
             Keys.pdfToolkitEnabled: true,
             Keys.wellnessEnabled: true,
+            Keys.mouseScrollEnabled: false,
+            Keys.mouseReverseVertical: true,
+            Keys.mouseReverseHorizontal: false,
+            Keys.mouseSmoothEnabled: true,
+            Keys.mouseStepSize: 36.0,
+            Keys.mouseSpeed: 1.0,
+            Keys.mouseInertiaDuration: 0.28,
+            Keys.mouseExcludedBundleIDs: [],
             Keys.completedOnboarding: false,
             Keys.archiveAction: ArchiveDoubleClickAction.previewBrowser.rawValue,
             Keys.stripMacMetadata: true,
             Keys.clipboardRetentionDays: 30,
             Keys.clipboardMaxItems: 500,
+            Keys.clipboardLocalEncryption: true,
             Keys.ignoredBundleIDs: [
                 "com.apple.Passwords",
                 "com.apple.keychainaccess",
                 "com.1password.1password",
                 "com.bitwarden.desktop"
             ],
+            Keys.recorderCodec: RecorderVideoCodec.hevc.rawValue,
             Keys.recorderFPS: 60,
             Keys.recordSystemAudio: true,
             Keys.recordMicrophone: false,
@@ -284,9 +356,10 @@ public final class PrismSettings {
             Keys.translationTargetLang: TranslationTargetLanguage.zhCN.rawValue,
             Keys.microBreakInterval: 20,
             Keys.microBreakDuration: 20,
-            Keys.macroBreakInterval: 55,
+            Keys.macroBreakInterval: 45,
             Keys.macroBreakDuration: 5,
             Keys.strictBreakMode: false,
+            Keys.autoDeferMeetings: true,
             Keys.idleThreshold: 180
         ])
 
@@ -298,6 +371,14 @@ public final class PrismSettings {
         self.isImageViewerEnabled = defaults.bool(forKey: Keys.imageViewerEnabled)
         self.isPDFToolkitEnabled = defaults.bool(forKey: Keys.pdfToolkitEnabled)
         self.isWellnessEnabled = defaults.bool(forKey: Keys.wellnessEnabled)
+        self.isMouseScrollEnabled = defaults.bool(forKey: Keys.mouseScrollEnabled)
+        self.mouseScrollReverseVertical = defaults.bool(forKey: Keys.mouseReverseVertical)
+        self.mouseScrollReverseHorizontal = defaults.bool(forKey: Keys.mouseReverseHorizontal)
+        self.mouseScrollSmoothEnabled = defaults.bool(forKey: Keys.mouseSmoothEnabled)
+        self.mouseScrollStepSize = defaults.double(forKey: Keys.mouseStepSize)
+        self.mouseScrollSpeed = defaults.double(forKey: Keys.mouseSpeed)
+        self.mouseScrollInertiaDuration = defaults.double(forKey: Keys.mouseInertiaDuration)
+        self.mouseScrollExcludedBundleIDs = defaults.stringArray(forKey: Keys.mouseExcludedBundleIDs) ?? []
         self.hasCompletedOnboarding = defaults.bool(forKey: Keys.completedOnboarding)
         self.archiveDoubleClickAction = ArchiveDoubleClickAction(
             rawValue: defaults.string(forKey: Keys.archiveAction) ?? ""
@@ -305,7 +386,11 @@ public final class PrismSettings {
         self.stripMacMetadataOnCompress = defaults.bool(forKey: Keys.stripMacMetadata)
         self.clipboardRetentionDays = defaults.integer(forKey: Keys.clipboardRetentionDays)
         self.clipboardMaxItems = defaults.integer(forKey: Keys.clipboardMaxItems)
+        self.clipboardLocalEncryptionEnabled = defaults.bool(forKey: Keys.clipboardLocalEncryption)
         self.ignoredClipboardBundleIDs = defaults.stringArray(forKey: Keys.ignoredBundleIDs) ?? []
+        self.recorderCodec = RecorderVideoCodec(
+            rawValue: defaults.string(forKey: Keys.recorderCodec) ?? ""
+        ) ?? .hevc
         self.recorderFPS = defaults.integer(forKey: Keys.recorderFPS)
         self.recordSystemAudio = defaults.bool(forKey: Keys.recordSystemAudio)
         self.recordMicrophone = defaults.bool(forKey: Keys.recordMicrophone)
@@ -336,6 +421,13 @@ public final class PrismSettings {
         self.macroBreakIntervalMinutes = defaults.integer(forKey: Keys.macroBreakInterval)
         self.macroBreakDurationMinutes = defaults.integer(forKey: Keys.macroBreakDuration)
         self.strictBreakMode = defaults.bool(forKey: Keys.strictBreakMode)
+        self.autoDeferBreaksDuringMeetings = defaults.bool(forKey: Keys.autoDeferMeetings)
+        if let limitData = defaults.data(forKey: Keys.appDailyLimits),
+           let decoded = try? JSONDecoder().decode([String: Int].self, from: limitData) {
+            self.appDailyLimitMinutes = decoded
+        } else {
+            self.appDailyLimitMinutes = [:]
+        }
         self.idleThresholdSeconds = defaults.integer(forKey: Keys.idleThreshold)
 
         if let savedPath = defaults.string(forKey: Keys.saveDirectory) {

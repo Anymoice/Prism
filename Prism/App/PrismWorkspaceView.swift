@@ -6,9 +6,10 @@ public enum PrismWorkspaceSection: String, CaseIterable, Identifiable, Sendable 
     case clipboard = "剪贴板历史库"
     case archive = "解压缩与打包"
     case imageViewer = "极速 HDR 看图"
+    case mouseScroll = "鼠标滚轮增强"
     case pdfToolkit = "PDF 阅读与工具"
     case captureAndRecord = "截图与高清录屏"
-    case takeover = "文件关联引导接管"
+    case takeover = "文件关联与权限引导"
     case settings = "模块开关与偏好"
 
     public var id: String { rawValue }
@@ -19,6 +20,7 @@ public enum PrismWorkspaceSection: String, CaseIterable, Identifiable, Sendable 
         case .clipboard: return "doc.on.clipboard"
         case .archive: return "doc.zipper"
         case .imageViewer: return "photo.on.rectangle.angled"
+        case .mouseScroll: return "computermouse.fill"
         case .pdfToolkit: return "doc.richtext"
         case .captureAndRecord: return "camera.viewfinder"
         case .takeover: return "checkmark.seal"
@@ -27,7 +29,7 @@ public enum PrismWorkspaceSection: String, CaseIterable, Identifiable, Sendable 
     }
 }
 
-/// Unified native macOS 26 `NavigationSplitView` main workspace window hosting all 7 modules,
+/// Unified native macOS 26 `NavigationSplitView` main workspace window hosting all 8 modules,
 /// modular zero-overhead switches, and the guided file-association takeover wizard.
 public struct PrismWorkspaceView: View {
     @State private var selection: PrismWorkspaceSection
@@ -62,6 +64,8 @@ public struct PrismWorkspaceView: View {
             ArchiveWorkspaceView()
         case .imageViewer:
             ImageViewerWorkspaceView()
+        case .mouseScroll:
+            MouseScrollSettingsView()
         case .pdfToolkit:
             PDFToolkitWorkspaceView()
         case .captureAndRecord:
@@ -165,27 +169,34 @@ public struct PrismWorkspaceView: View {
                     Text("1Capture 风格高清录屏、实时屏幕画板与剪辑引擎")
                         .font(.headline)
 
-                    HStack(spacing: 18) {
+                    HStack(spacing: 16) {
                         Picker("导出格式", selection: Bindable(recorder).selectedFormat) {
                             ForEach(ScreenRecorderEngine.OutputFormat.allCases, id: \.rawValue) { fmt in
                                 Text(fmt.rawValue).tag(fmt)
                             }
                         }
-                        .frame(width: 210)
+                        .frame(width: 185)
+
+                        Picker("视频编码", selection: $settings.recorderCodec) {
+                            ForEach(PrismSettings.RecorderVideoCodec.allCases) { codec in
+                                Text(codec.rawValue).tag(codec)
+                            }
+                        }
+                        .frame(width: 175)
 
                         Picker("录制帧率", selection: $settings.recorderFPS) {
                             Text("30 FPS").tag(30)
                             Text("60 FPS").tag(60)
                             Text("120 FPS (ProMotion)").tag(120)
                         }
-                        .frame(width: 200)
+                        .frame(width: 175)
 
-                        Picker("录制前倒计时", selection: $settings.recorderCountdownSeconds) {
-                            Text("无倒计时").tag(0)
-                            Text("3 秒倒计时").tag(3)
-                            Text("5 秒倒计时").tag(5)
+                        Picker("倒计时", selection: $settings.recorderCountdownSeconds) {
+                            Text("无").tag(0)
+                            Text("3 秒").tag(3)
+                            Text("5 秒").tag(5)
                         }
-                        .frame(width: 190)
+                        .frame(width: 120)
                     }
 
                     VStack(alignment: .leading, spacing: 8) {
@@ -259,24 +270,32 @@ public struct PrismWorkspaceView: View {
 
                 generalAndShortcutsCard
 
-                Text("七大原生模块独立启停开关（关闭即彻底卸载对应后台监听与内存）")
+                Text("八大原生模块独立启停开关（关闭即彻底卸载对应后台监听与内存）")
                     .font(.headline)
 
                 VStack(spacing: 10) {
-                    moduleSwitchRow("1. 截图、置顶贴图、标注与离线 OCR", subtitle: "支持选区直接即时标注、Vision 敏感信息自动打码、长截图", isOn: $settings.isCaptureEnabled)
-                    moduleSwitchRow("2. 高清录屏、系统内录与按键回显", subtitle: "支持点击自动平滑缩放 (Auto-Zoom)、激光笔与单应用音频隔离", isOn: $settings.isRecorderEnabled)
-                    moduleSwitchRow("3. 剪贴板历史中心（自动过滤密码）", subtitle: "支持粘贴队列 (Paste Stack)、多选合并粘贴与智能文本变换", isOn: $settings.isClipboardEnabled)
-                    moduleSwitchRow("4. 原生解压缩与清净归档器", subtitle: "支持 ZIP / 7Z / RAR / TAR / AAR", isOn: $settings.isArchiveEnabled)
-                    moduleSwitchRow("5. 极速 EDR / HDR 看图与实况文本", subtitle: "支持双击图片极速打开", isOn: $settings.isImageViewerEnabled)
-                    moduleSwitchRow("6. 原生 PDFKit 阅读批注与工具箱", subtitle: "支持智能护眼暗黑模式、触控板手写签名与双层可搜索 OCR PDF", isOn: $settings.isPDFToolkitEnabled)
-                    moduleSwitchRow("7. 屏幕使用时间统计与护眼休息遮罩", subtitle: "关闭后停止活跃统计计时", isOn: $settings.isWellnessEnabled)
+                    moduleSwitchRow("1. 截图、置顶贴图、16 项标注、翻译与离线 OCR", subtitle: "支持选区直接即时标注、像素标尺、Vision 自动打码、PNG/JPEG/HEIC/WebP", isOn: $settings.isCaptureEnabled)
+                    moduleSwitchRow("2. 高清录屏、系统内录与按键回显", subtitle: "支持 H.264/HEVC、点击自动平滑缩放 (Auto-Zoom) 与激光笔", isOn: $settings.isRecorderEnabled)
+                    moduleSwitchRow("3. 剪贴板历史中心（本地 AES-256 加密存储）", subtitle: "支持粘贴队列、多选合并、智能文本变换 · 自动过滤密码标记", isOn: $settings.isClipboardEnabled)
+                    moduleSwitchRow("4. 原生解压缩与清净归档器（防路径穿越/解压炸弹）", subtitle: "支持 ZIP / 7Z / RAR / TAR / GZ / BZ2 / XZ / AAR 与中文编码修复", isOn: $settings.isArchiveEnabled)
+                    moduleSwitchRow("5. 极速 EDR / HDR 看图与实况文本", subtitle: "支持 RAW / HEIC / WebP / GIF / TIFF 双击极速打开", isOn: $settings.isImageViewerEnabled)
+                    moduleSwitchRow("6. 鼠标滚轮增强（独立 CGEventTap 引擎）", subtitle: "仅反转外接鼠标滚轮、不影响触控板 · 120Hz 平滑滚动与按应用排除", isOn: $settings.isMouseScrollEnabled)
+                    moduleSwitchRow("7. 原生 PDFKit 阅读批注与工具箱", subtitle: "支持暗黑阅读、触控板手写签名、加密/解密与双层可搜索 OCR PDF", isOn: $settings.isPDFToolkitEnabled)
+                    moduleSwitchRow("8. 屏幕使用时间统计与护眼休息遮罩", subtitle: "支持日/周图表、45+5 休息周期、锁屏/睡眠自动暂停与会议自动顺延", isOn: $settings.isWellnessEnabled)
                 }
                 .padding(16)
                 .prismGlassCard(cornerRadius: 18)
 
                 VStack(alignment: .leading, spacing: 12) {
-                    Text("解压缩与打包偏好")
+                    Text("剪贴板本地加密与解压缩偏好")
                         .font(.headline)
+
+                    Toggle("使用 AES-256-GCM 加密存储本地剪贴板历史（密钥存于本机钥匙串）", isOn: $settings.clipboardLocalEncryptionEnabled)
+                    Text("提示：在 macOS 26/27「系统设置 → 隐私与安全性 → 从其他 App 粘贴」中将 Prism 设为「始终允许」，可避免后台记录剪贴板时频繁弹窗。")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+
+                    Divider().opacity(0.3)
 
                     Picker("Finder 双击压缩包行为", selection: $settings.archiveDoubleClickAction) {
                         ForEach(PrismSettings.ArchiveDoubleClickAction.allCases, id: \.rawValue) { act in

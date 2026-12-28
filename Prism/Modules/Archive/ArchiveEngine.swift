@@ -34,12 +34,53 @@ public enum ArchiveEngine {
         case unsupportedOrCorrupted(String)
         case extractionFailed(String)
         case compressionFailed(String)
+        case securityViolation(String)
 
         public var errorDescription: String? {
             switch self {
             case .unsupportedOrCorrupted(let msg): return "无法读取压缩包：\(msg)"
             case .extractionFailed(let msg): return "解压失败：\(msg)"
             case .compressionFailed(let msg): return "压缩打包失败：\(msg)"
+            case .securityViolation(let msg): return "安全拦截：\(msg)"
+            }
+        }
+    }
+
+    // MARK: - Path Traversal & Zip Bomb Security Guard
+
+    public static let maxAllowedEntries: Int = 100_000
+    public static let maxAllowedUncompressedBytes: Int64 = 20 * 1024 * 1024 * 1024 // 20 GB
+    public static let maxSafeCompressionRatio: Double = 120.0
+
+    /// Validates archive entries against path traversal (`..` or absolute paths) and zip bombs.
+    public static func validateEntriesSecurity(
+        entries: [(path: String, size: Int64, isDir: Bool)],
+        compressedArchiveBytes: Int64
+    ) throws {
+        if entries.count > maxAllowedEntries {
+            throw EngineError.securityViolation("压缩包内文件数量异常（\(entries.count) 项），疑似解压炸弹已阻止")
+        }
+
+        var totalUncompressed: Int64 = 0
+        for item in entries {
+            let normalized = item.path.replacingOccurrences(of: "\\", with: "/")
+            if normalized.hasPrefix("/") {
+                throw EngineError.securityViolation("检测到绝对路径穿越风险：\(item.path)")
+            }
+            let components = normalized.split(separator: "/")
+            if components.contains("..") {
+                throw EngineError.securityViolation("检测到相对路径穿越风险（..）：\(item.path)")
+            }
+            totalUncompressed = totalUncompressed &+ max(item.size, 0)
+            if totalUncompressed > maxAllowedUncompressedBytes {
+                throw EngineError.securityViolation("压缩包解压总体积超过 20 GB 安全上限，疑似解压炸弹已阻止")
+            }
+        }
+
+        if compressedArchiveBytes > 0 && totalUncompressed > 200 * 1024 * 1024 {
+            let ratio = Double(totalUncompressed) / Double(compressedArchiveBytes)
+            if ratio > maxSafeCompressionRatio {
+                throw EngineError.securityViolation("压缩率异常（\(Int(ratio))x），疑似解压炸弹已阻止")
             }
         }
     }
@@ -63,6 +104,7 @@ public enum ArchiveEngine {
     // MARK: - Smart Anti-Scatter Extraction
 
     /// Inspects root entries before extracting:
+    /// - Validates against path traversal (`..` / absolute paths) & zip bombs first.
     /// - If the archive contains a single root directory, extracts directly without double-folder nesting.
     /// - If the archive contains multiple loose files at root, creates a clean folder named after the archive.
     public static func extractSmartly(
@@ -81,11 +123,14 @@ public enum ArchiveEngine {
                 return targetDir
             }
 
-            let listing = (try? runProcess(executable: "/usr/bin/tar", arguments: ["-tf", archiveURL.path])) ?? ""
+            let verboseOut = (try? runProcess(executable: "/usr/bin/tar", arguments: ["-tvf", archiveURL.path])) ?? ""
+            let parsedEntries = parseTarVerboseListing(verboseOut)
+            let compressedSize = (try? FileManager.default.attributesOfItem(atPath: archiveURL.path)[.size] as? Int64) ?? 0
+            try validateEntriesSecurity(entries: parsedEntries, compressedArchiveBytes: compressedSize)
+
             let topLevelNames = Set(
-                listing
-                    .split(whereSeparator: \.isNewline)
-                    .map { String($0).trimmingCharacters(in: CharacterSet(charactersIn: "/")) }
+                parsedEntries
+                    .map { $0.path.trimmingCharacters(in: CharacterSet(charactersIn: "/")) }
                     .filter { !$0.isEmpty && !$0.hasPrefix("__MACOSX") && $0 != ".DS_Store" }
                     .compactMap { $0.split(separator: "/").first.map(String.init) }
             )
@@ -106,9 +151,8 @@ public enum ArchiveEngine {
                 try FileManager.default.createDirectory(at: extractTarget, withIntermediateDirectories: true)
             }
 
-            var args: [String] = ["-xf", archiveURL.path, "-C", extractTarget.path]
+            let args: [String] = ["-xf", archiveURL.path, "-C", extractTarget.path]
             if let password, !password.isEmpty {
-                // Supported by bsdtar / unzip options when encrypted
                 _ = password
             }
             _ = try runProcess(executable: "/usr/bin/tar", arguments: args)

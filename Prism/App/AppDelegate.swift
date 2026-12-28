@@ -65,6 +65,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegat
     private func syncAllBackgroundModules() {
         ClipboardService.shared.syncRunningState()
         WellnessCoordinator.shared.syncRunningState()
+        MouseScrollEngine.shared.syncRunningState()
         GlobalHotKeyCenter.shared.installDefaultShortcuts()
     }
 

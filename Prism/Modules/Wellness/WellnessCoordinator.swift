@@ -4,6 +4,7 @@ import Foundation
 import Observation
 import SQLite3
 import SwiftUI
+import UserNotifications
 
 public struct AppUsageSummary: Identifiable, Sendable {
     public var id: String { bundleID }
@@ -19,8 +20,16 @@ public struct HourlyUsageBucket: Identifiable, Sendable {
     public let minutes: Double
 }
 
+public struct DailyUsageBucket: Identifiable, Sendable {
+    public var id: String { dateKey }
+    public let dateKey: String
+    public let shortLabel: String
+    public let hours: Double
+}
+
 /// 100% offline event-driven Screen Time tracker & dual-track (20-20-20 Micro + Macro) Liquid Glass Break Reminder.
-/// Automatically suppresses break interruptions while `ScreenRecorderEngine.shared.isRecording` is active.
+/// Pauses on idle/lock/sleep, auto-defers breaks during screen recording or video meetings/presentations,
+/// and supports per-app daily time limit notifications.
 @MainActor
 @Observable
 public final class WellnessCoordinator {
@@ -48,8 +57,9 @@ public final class WellnessCoordinator {
     public private(set) var todayTotalSeconds: Double = 0
     public private(set) var todayApps: [AppUsageSummary] = []
     public private(set) var todayHourly: [HourlyUsageBucket] = []
+    public private(set) var weeklyDaily: [DailyUsageBucket] = []
     public private(set) var secondsUntilNextMicroBreak: Int = 20 * 60
-    public private(set) var secondsUntilNextMacroBreak: Int = 55 * 60
+    public private(set) var secondsUntilNextMacroBreak: Int = 45 * 60
     public private(set) var isOnBreak: Bool = false
     public private(set) var breakRemainingSeconds: Int = 0
     public private(set) var activeBreakKind: BreakKind = .micro
@@ -60,13 +70,28 @@ public final class WellnessCoordinator {
     private var preBreakPanel: LiquidGlassPanel?
     private var breakOverlayPanels: [LiquidGlassPanel] = []
     private var isScreenAsleep: Bool = false
+    private var isScreenLocked: Bool = false
     private var preBreakShownForCurrentCycle: Bool = false
     private var workspaceObservers: [NSObjectProtocol] = []
+    private var distributedObservers: [NSObjectProtocol] = []
+    private var alertedLimitsToday: Set<String> = []
+
+    private static let meetingOrPresentationBundleIDs: Set<String> = [
+        "us.zoom.xos",
+        "com.microsoft.teams2",
+        "com.microsoft.teams",
+        "com.cisco.webexmeetingsapp",
+        "com.apple.FaceTime",
+        "com.apple.iWork.Keynote",
+        "com.microsoft.Powerpoint",
+        "com.tencent.meeting"
+    ]
 
     public init(database: PrismDatabase = .shared) {
         self.db = database
         resetTimersFromSettings()
         reloadTodayStats()
+        reloadWeeklyStats()
     }
 
     public func syncRunningState() {
@@ -99,6 +124,31 @@ public final class WellnessCoordinator {
                 MainActor.assumeIsolated { self?.isScreenAsleep = false }
             }
         )
+        workspaceObservers.append(
+            nc.addObserver(forName: NSWorkspace.willSleepNotification, object: nil, queue: .main) { [weak self] _ in
+                MainActor.assumeIsolated { self?.isScreenAsleep = true }
+            }
+        )
+        workspaceObservers.append(
+            nc.addObserver(forName: NSWorkspace.didWakeNotification, object: nil, queue: .main) { [weak self] _ in
+                MainActor.assumeIsolated {
+                    self?.isScreenAsleep = false
+                    self?.resetTimersFromSettings()
+                }
+            }
+        )
+
+        let dnc = DistributedNotificationCenter.default()
+        distributedObservers.append(
+            dnc.addObserver(forName: NSNotification.Name("com.apple.screenIsLocked"), object: nil, queue: .main) { [weak self] _ in
+                MainActor.assumeIsolated { self?.isScreenLocked = true }
+            }
+        )
+        distributedObservers.append(
+            dnc.addObserver(forName: NSNotification.Name("com.apple.screenIsUnlocked"), object: nil, queue: .main) { [weak self] _ in
+                MainActor.assumeIsolated { self?.isScreenLocked = false }
+            }
+        )
 
         let timer = DispatchSource.makeTimerSource(queue: .main)
         timer.schedule(deadline: .now() + .seconds(5), repeating: .seconds(5), leeway: .seconds(1))
@@ -110,6 +160,7 @@ public final class WellnessCoordinator {
         timer.resume()
         heartbeatTimer = timer
         reloadTodayStats()
+        reloadWeeklyStats()
     }
 
     public func stopTracking() {
@@ -120,17 +171,21 @@ public final class WellnessCoordinator {
             nc.removeObserver(obs)
         }
         workspaceObservers.removeAll()
+        let dnc = DistributedNotificationCenter.default()
+        for obs in distributedObservers {
+            dnc.removeObserver(obs)
+        }
+        distributedObservers.removeAll()
     }
 
     // MARK: - Heartbeat & AFK Detection
 
     private func processHeartbeat(intervalSeconds: Int) {
-        guard !isScreenAsleep, !isOnBreak else { return }
+        guard !isScreenAsleep, !isScreenLocked, !isOnBreak else { return }
 
         let idleSeconds = CGEventSource.secondsSinceLastEventType(.combinedSessionState, eventType: .null)
         let threshold = Double(max(PrismSettings.shared.idleThresholdSeconds, 30))
         if idleSeconds >= threshold {
-            // User has been away for longer than idle threshold; if idle > 5 min, auto-reset micro break
             if idleSeconds >= 300 {
                 resetTimersFromSettings()
             }
@@ -142,9 +197,9 @@ public final class WellnessCoordinator {
             let name = frontApp.localizedName ?? bundleID
             let category = Self.classifyAppCategory(bundleID: bundleID, name: name)
             recordActiveUsage(bundleID: bundleID, appName: name, category: category, deltaSeconds: Double(intervalSeconds))
+            checkAppDailyLimitIfNeeded(bundleID: bundleID, appName: name)
         }
 
-        // Advance break countdowns unless Smart DND is active (e.g., Prism Screen Recorder is recording!)
         if isSmartDNDActive() {
             return
         }
@@ -170,7 +225,53 @@ public final class WellnessCoordinator {
         if ScreenRecorderEngine.shared.isRecording {
             return true
         }
+        if PrismSettings.shared.autoDeferBreaksDuringMeetings,
+           let frontBundle = NSWorkspace.shared.frontmostApplication?.bundleIdentifier,
+           Self.meetingOrPresentationBundleIDs.contains(frontBundle) {
+            return true
+        }
         return false
+    }
+
+    private func checkAppDailyLimitIfNeeded(bundleID: String, appName: String) {
+        guard let limitMins = PrismSettings.shared.appDailyLimitMinutes[bundleID], limitMins > 0 else { return }
+        let dayKey = "\(Self.dateKey(for: Date())):\(bundleID)"
+        guard !alertedLimitsToday.contains(dayKey) else { return }
+        if let summary = todayApps.first(where: { $0.bundleID == bundleID }),
+           summary.totalSeconds >= Double(limitMins * 60) {
+            alertedLimitsToday.insert(dayKey)
+            let content = UNMutableNotificationContent()
+            content.title = "Prism 应用时长提醒"
+            content.body = "「\(appName)」今日活跃使用已达到 \(limitMins) 分钟限额，请注意劳逸结合。"
+            content.sound = .default
+            let req = UNNotificationRequest(identifier: dayKey, content: content, trigger: nil)
+            UNUserNotificationCenter.current().add(req)
+        }
+    }
+
+    public func reloadWeeklyStats(referenceDate: Date = Date()) {
+        let cal = Calendar.current
+        let shortFmt = DateFormatter()
+        shortFmt.dateFormat = "MM/dd"
+
+        var buckets: [DailyUsageBucket] = []
+        for offset in stride(from: -6, through: 0, by: 1) {
+            guard let day = cal.date(byAdding: .day, value: offset, to: referenceDate) else { continue }
+            let key = Self.dateKey(for: day)
+            var totalSec: Double = 0
+            db.withConnection { conn in
+                var stmt: OpaquePointer?
+                if sqlite3_prepare_v2(conn, "SELECT SUM(total_seconds) FROM screen_time_daily WHERE date_key = ?;", -1, &stmt, nil) == SQLITE_OK {
+                    sqlite3_bind_text(stmt, 1, (key as NSString).utf8String, -1, nil)
+                    if sqlite3_step(stmt) == SQLITE_ROW {
+                        totalSec = sqlite3_column_double(stmt, 0)
+                    }
+                }
+                sqlite3_finalize(stmt)
+            }
+            buckets.append(DailyUsageBucket(dateKey: key, shortLabel: shortFmt.string(from: day), hours: totalSec / 3600.0))
+        }
+        weeklyDaily = buckets
     }
 
     // MARK: - Break Presentation (Pre-Break Capsule & Multi-Monitor Liquid Glass Overlay)

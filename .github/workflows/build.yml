@@ -150,13 +150,13 @@ jobs:
         run: |
           TAG_NAME="${GITHUB_REF_NAME}"
           if [[ "$TAG_NAME" != v* ]]; then
-            TAG_NAME="v0.6.0"
+            TAG_NAME="v1.0.0"
           fi
           if gh release view "$TAG_NAME" >/dev/null 2>&1; then
             gh release upload "$TAG_NAME" Prism.dmg Prism-macOS.zip --clobber
           else
             gh release create "$TAG_NAME" Prism.dmg Prism-macOS.zip \
-              --title "Prism ${TAG_NAME} — 1Capture Flat-Dark Capture Bar, Screenshot Translation, Pixel Ruler & Quick Beautify" \
-              --notes "Prism ${TAG_NAME}：1) 截图选区按钮与工具条彻底改版为 1Capture 紧凑深色扁平风格（仅窗口顶部控制条保留 Liquid Glass 玻璃效果），图标高对比、响应更利落；2) 新增 1Capture v1.13.0 同款「截图翻译」（支持图片覆盖模式与双语文本模式、自动语言检测、一键复制译文与贴图）；3) 新增像素标尺测量工具 (U 键，支持 Shift 水平/垂直吸附)；4) 选区动作条直接内置快捷美化渐变衬底切换；5) 设置页新增默认标注工具、5x 放大镜显隐、快门提示音开关、自定义文件名前缀与翻译目标语言配置。"
+              --title "Prism ${TAG_NAME} — macOS 26/27 Native 8-Module All-in-One Suite" \
+              --notes "Prism ${TAG_NAME} 正式大版本发布（macOS 26+/27 纯原生 Swift 6 + SwiftUI + AppKit 八合一效率套件）：1) 全新第 8 模块「鼠标滚轮增强」（独立原生 CGEventTap 引擎：仅反转外接鼠标滚轮、完全放行触控板、垂直/水平独立设置、120Hz 平滑滚动可调步长/速度/惯性、按应用排除、一键暂停与回调超时自动恢复）；2) 液态玻璃组件全面响应系统无障碍设置（降低透明度 / 增强对比度 / 减弱动态效果）；3) 截图支持多显示器光标所在屏自动识别、PNG/JPEG/HEIC/WebP 四格式导出、1Capture 紧凑深色 16 工具栏与截图翻译；4) 录屏新增 H.264 / HEVC 编码可选与点击 Auto-Zoom；5) 剪贴板新增本地 AES-256-GCM 加密存储（密钥存于本机钥匙串）与系统剪贴板「始终允许」授权引导；6) 解压缩新增防路径穿越 (../绝对路径) 与防解压炸弹安全校验；7) PDF 新增已知密码解密移除密码功能；8) 屏幕使用时间新增近 7 天周视图图表、锁屏/系统睡眠自动暂停计时、默认 45+5 分钟工作休息周期、会议演示自动延后与应用每日时长限额提醒。"
           fi
 

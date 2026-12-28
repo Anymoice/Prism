@@ -359,8 +359,10 @@ public final class ClipboardService {
             if sqlite3_prepare_v2(conn, sql, -1, &stmt, nil) == SQLITE_OK {
                 sqlite3_bind_text(stmt, 1, (id as NSString).utf8String, -1, nil)
                 sqlite3_bind_text(stmt, 2, (kind.rawValue as NSString).utf8String, -1, nil)
+                let encryptEnabled = PrismSettings.shared.clipboardLocalEncryptionEnabled
                 if let textContent {
-                    sqlite3_bind_text(stmt, 3, (textContent as NSString).utf8String, -1, nil)
+                    let storedText = encryptEnabled ? PrismLocalCrypto.encrypt(textContent) : textContent
+                    sqlite3_bind_text(stmt, 3, (storedText as NSString).utf8String, -1, nil)
                 } else {
                     sqlite3_bind_null(stmt, 3)
                 }
@@ -369,7 +371,8 @@ public final class ClipboardService {
                 } else {
                     sqlite3_bind_null(stmt, 4)
                 }
-                sqlite3_bind_text(stmt, 5, (previewTitle as NSString).utf8String, -1, nil)
+                let storedPreview = encryptEnabled ? PrismLocalCrypto.encrypt(previewTitle) : previewTitle
+                sqlite3_bind_text(stmt, 5, (storedPreview as NSString).utf8String, -1, nil)
                 if let mediaPath {
                     sqlite3_bind_text(stmt, 6, (mediaPath as NSString).utf8String, -1, nil)
                 } else {
@@ -550,9 +553,11 @@ public final class ClipboardService {
                 while sqlite3_step(stmt) == SQLITE_ROW {
                     let id = Self.columnString(stmt, 0) ?? UUID().uuidString
                     let kindRaw = Self.columnString(stmt, 1) ?? "text"
-                    let textContent = Self.columnString(stmt, 2)
+                    let rawTextContent = Self.columnString(stmt, 2)
+                    let textContent = rawTextContent.map { PrismLocalCrypto.decrypt($0) }
                     let rtfPath = Self.columnString(stmt, 3)
-                    let preview = Self.columnString(stmt, 4) ?? ""
+                    let rawPreview = Self.columnString(stmt, 4) ?? ""
+                    let preview = PrismLocalCrypto.decrypt(rawPreview)
                     let mediaPath = Self.columnString(stmt, 5)
                     let hash = Self.columnString(stmt, 6) ?? ""
                     let bundleID = Self.columnString(stmt, 7)

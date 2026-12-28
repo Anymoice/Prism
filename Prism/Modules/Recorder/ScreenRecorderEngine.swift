@@ -144,6 +144,7 @@ public final class ScreenRecorderEngine: NSObject {
                 width: config.width,
                 height: config.height,
                 isGIF: selectedFormat == .gif,
+                useH264: settings.recorderCodec == .h264,
                 capturesAudio: config.capturesAudio,
                 capturesMicrophone: (selectedFormat == .mp4) && settings.recordMicrophone
             )
@@ -433,6 +434,7 @@ private final class StreamSampleForwarder: NSObject, SCStreamOutput, @unchecked 
         width: Int,
         height: Int,
         isGIF: Bool,
+        useH264: Bool = false,
         capturesAudio: Bool,
         capturesMicrophone: Bool
     ) throws {
@@ -443,7 +445,7 @@ private final class StreamSampleForwarder: NSObject, SCStreamOutput, @unchecked 
         if !isGIF {
             let writer = try AVAssetWriter(outputURL: outputURL, fileType: .mp4)
             let videoSettings: [String: Any] = [
-                AVVideoCodecKey: AVVideoCodecType.hevc,
+                AVVideoCodecKey: useH264 ? AVVideoCodecType.h264 : AVVideoCodecType.hevc,
                 AVVideoWidthKey: width,
                 AVVideoHeightKey: height
             ]

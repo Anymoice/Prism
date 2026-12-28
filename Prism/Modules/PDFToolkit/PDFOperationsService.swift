@@ -136,6 +136,19 @@ public enum PDFOperationsService {
         return document.write(to: outputURL, withOptions: opts)
     }
 
+    /// Unlocks a password-protected PDF using a known password and writes an unencrypted copy.
+    public static func writeDecrypted(
+        inputURL: URL,
+        password: String,
+        outputURL: URL
+    ) -> Bool {
+        guard let doc = PDFDocument(url: inputURL) else { return false }
+        if doc.isLocked {
+            guard doc.unlock(withPassword: password) else { return false }
+        }
+        return doc.write(to: outputURL)
+    }
+
     // MARK: - Images <-> PDF Conversion
 
     public static func imagesToPDF(imageURLs: [URL], outputURL: URL) {

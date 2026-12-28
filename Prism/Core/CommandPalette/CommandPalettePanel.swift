@@ -146,6 +146,15 @@ public final class CommandPaletteCoordinator {
                 ImageViewerCoordinator.shared.openImage()
             },
             PrismCommandItem(
+                title: "鼠标滚轮增强（方向反转 / 120Hz 平滑滚动）",
+                subtitle: "鼠标滚轮增强",
+                icon: "computermouse.fill",
+                shortcut: nil,
+                keywords: "mouse scroll wheel smooth mos reverse"
+            ) {
+                self.onOpenWorkspaceSection?(.mouseScroll)
+            },
+            PrismCommandItem(
                 title: "打开原生 PDF 阅读与工具箱",
                 subtitle: "PDF 工具箱",
                 icon: "doc.richtext",

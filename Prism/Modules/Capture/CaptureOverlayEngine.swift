@@ -93,6 +93,7 @@ public enum CaptureAspectRatioPreset: String, CaseIterable, Identifiable, Sendab
 public enum CaptureExportFormat: String, CaseIterable, Identifiable, Sendable {
     case png = "PNG"
     case jpeg = "JPEG"
+    case heic = "HEIC"
     case webp = "WebP"
 
     public var id: String { rawValue }
@@ -101,6 +102,7 @@ public enum CaptureExportFormat: String, CaseIterable, Identifiable, Sendable {
         switch self {
         case .png: return "png"
         case .jpeg: return "jpg"
+        case .heic: return "heic"
         case .webp: return "webp"
         }
     }
@@ -109,6 +111,7 @@ public enum CaptureExportFormat: String, CaseIterable, Identifiable, Sendable {
         switch self {
         case .png: return .png
         case .jpeg: return .jpeg
+        case .heic: return .heic
         case .webp: return .webP
         }
     }
@@ -569,6 +572,16 @@ public enum CaptureInlineRenderer {
             return NSBitmapImageRep(cgImage: cgImage).representation(using: .png, properties: [:])
         case .jpeg:
             return NSBitmapImageRep(cgImage: cgImage).representation(using: .jpeg, properties: [.compressionFactor: 0.90])
+        case .heic:
+            let data = NSMutableData()
+            guard let dest = CGImageDestinationCreateWithData(data, UTType.heic.identifier as CFString, 1, nil) else {
+                return NSBitmapImageRep(cgImage: cgImage).representation(using: .png, properties: [:])
+            }
+            CGImageDestinationAddImage(dest, cgImage, [kCGImageDestinationLossyCompressionQuality: 0.88] as CFDictionary)
+            guard CGImageDestinationFinalize(dest) else {
+                return NSBitmapImageRep(cgImage: cgImage).representation(using: .png, properties: [:])
+            }
+            return data as Data
         case .webp:
             let data = NSMutableData()
             guard let dest = CGImageDestinationCreateWithData(data, UTType.webP.identifier as CFString, 1, nil) else {
