@@ -235,7 +235,7 @@ public final class WellnessCoordinator {
 
     private func checkAppDailyLimitIfNeeded(bundleID: String, appName: String) {
         guard let limitMins = PrismSettings.shared.appDailyLimitMinutes[bundleID], limitMins > 0 else { return }
-        let dayKey = "\(Self.dateKey(for: Date())):\(bundleID)"
+        let dayKey = "\(Self.dayKeyString(for: Date())):\(bundleID)"
         guard !alertedLimitsToday.contains(dayKey) else { return }
         if let summary = todayApps.first(where: { $0.bundleID == bundleID }),
            summary.totalSeconds >= Double(limitMins * 60) {
@@ -257,11 +257,11 @@ public final class WellnessCoordinator {
         var buckets: [DailyUsageBucket] = []
         for offset in stride(from: -6, through: 0, by: 1) {
             guard let day = cal.date(byAdding: .day, value: offset, to: referenceDate) else { continue }
-            let key = Self.dateKey(for: day)
+            let key = Self.dayKeyString(for: day)
             var totalSec: Double = 0
             db.withConnection { conn in
                 var stmt: OpaquePointer?
-                if sqlite3_prepare_v2(conn, "SELECT SUM(total_seconds) FROM screen_time_daily WHERE date_key = ?;", -1, &stmt, nil) == SQLITE_OK {
+                if sqlite3_prepare_v2(conn, "SELECT SUM(duration_seconds) FROM screen_time_sessions WHERE day_key = ?;", -1, &stmt, nil) == SQLITE_OK {
                     sqlite3_bind_text(stmt, 1, (key as NSString).utf8String, -1, nil)
                     if sqlite3_step(stmt) == SQLITE_ROW {
                         totalSec = sqlite3_column_double(stmt, 0)
