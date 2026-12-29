@@ -2,11 +2,12 @@ import CryptoKit
 import Foundation
 import Security
 
-/// Local-only AES-256-GCM encryption helper for protecting sensitive clipboard history at rest in SQLite.
-/// Stores a randomly generated 256-bit symmetric key in the user's macOS Keychain (with an app-support fallback
+/// Local-only AES-256-GCM encryption helper for protecting sensitive clipboard text, images, and RTF data at rest.
+/// Stores a randomly generated 256-bit symmetric key in the user's macOS Keychain (with an app-support 0600 fallback
 /// for unsigned/ad-hoc environments where Keychain prompts might interrupt background capture).
 public enum PrismLocalCrypto {
     private static let prefix = "PRISM_ENC_V1:"
+    private static let binaryMagic = Data("PRSMENC1".utf8) // 8-byte magic header for encrypted .png / .rtf payloads
     private static let keyAccount = "com.anymoice.Prism.clipboard.aes256.v1"
 
     /// Encrypts plaintext UTF-8 string into a prefixed base64 AES-256-GCM ciphertext.
@@ -36,6 +37,35 @@ public enum PrismLocalCrypto {
 
     public static func isEncrypted(_ stored: String) -> Bool {
         stored.hasPrefix(prefix)
+    }
+
+    /// Encrypts raw binary data (`.png`, `.rtf`, etc.) with AES-256-GCM prefixed by `PRSMENC1`.
+    public static func encryptData(_ plaintext: Data, using key: SymmetricKey = loadOrCreateKey()) -> Data {
+        guard !plaintext.isEmpty else { return plaintext }
+        guard let sealed = try? AES.GCM.seal(plaintext, using: key),
+              let combined = sealed.combined else {
+            return plaintext
+        }
+        var out = Data(capacity: binaryMagic.count + combined.count)
+        out.append(binaryMagic)
+        out.append(combined)
+        return out
+    }
+
+    /// Decrypts binary data encrypted by `encryptData(_:using:)`.
+    /// Unencrypted legacy files without the `PRSMENC1` header are returned untouched.
+    public static func decryptData(_ stored: Data, using key: SymmetricKey = loadOrCreateKey()) -> Data {
+        guard isDataEncrypted(stored) else { return stored }
+        let payload = stored.dropFirst(binaryMagic.count)
+        guard let box = try? AES.GCM.SealedBox(combined: payload),
+              let opened = try? AES.GCM.open(box, using: key) else {
+            return stored
+        }
+        return opened
+    }
+
+    public static func isDataEncrypted(_ stored: Data) -> Bool {
+        stored.count > binaryMagic.count && stored.starts(with: binaryMagic)
     }
 
     public static func loadOrCreateKey() -> SymmetricKey {

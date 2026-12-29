@@ -96,5 +96,58 @@
             </array>
         </dict>
     </array>
+    <key>CFBundleURLTypes</key>
+    <array>
+        <dict>
+            <key>CFBundleTypeRole</key>
+            <string>Editor</string>
+            <key>CFBundleURLName</key>
+            <string>com.anymoice.Prism.url</string>
+            <key>CFBundleURLSchemes</key>
+            <array>
+                <string>prism</string>
+            </array>
+        </dict>
+    </array>
+    <key>NSServices</key>
+    <array>
+        <dict>
+            <key>NSMenuItem</key>
+            <dict>
+                <key>default</key>
+                <string>使用 Prism 智能解压</string>
+            </dict>
+            <key>NSMessage</key>
+            <string>extractWithPrism</string>
+            <key>NSPortName</key>
+            <string>Prism</string>
+            <key>NSSendFileTypes</key>
+            <array>
+                <string>public.archive</string>
+                <string>public.zip-archive</string>
+                <string>org.7-zip.7-zip-archive</string>
+                <string>com.rarlab.rar-archive</string>
+                <string>public.tar-archive</string>
+                <string>org.gnu.gnu-zip-archive</string>
+            </array>
+        </dict>
+        <dict>
+            <key>NSMenuItem</key>
+            <dict>
+                <key>default</key>
+                <string>使用 Prism 清净打包为 ZIP</string>
+            </dict>
+            <key>NSMessage</key>
+            <string>compressWithPrism</string>
+            <key>NSPortName</key>
+            <string>Prism</string>
+            <key>NSSendFileTypes</key>
+            <array>
+                <string>public.item</string>
+                <string>public.data</string>
+                <string>public.directory</string>
+            </array>
+        </dict>
+    </array>
 </dict>
 </plist>

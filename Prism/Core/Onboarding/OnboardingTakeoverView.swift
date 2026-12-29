@@ -137,7 +137,7 @@ public struct OnboardingTakeoverView: View {
             VStack(alignment: .leading, spacing: 4) {
                 Text("欢迎使用 Prism（棱镜）")
                     .font(.title2.bold())
-                Text("纯 macOS 26+ 原生 Liquid Glass 效率工具套件 — 截图贴图、录屏、剪贴板、解压缩、HDR 看图、PDF 工具箱与护眼休息。")
+                Text("纯 macOS 26+/27 原生 Liquid Glass 八合一效率套件 — 截图贴图翻译、高清录屏、加密剪贴板、解压缩、HDR 看图、鼠标滚轮增强、PDF 工具箱与护眼番茄钟。")
                     .font(.subheadline)
                     .foregroundStyle(.secondary)
             }
@@ -145,9 +145,14 @@ public struct OnboardingTakeoverView: View {
     }
 
     private var permissionsSection: some View {
-        VStack(alignment: .leading, spacing: 10) {
+        let columns = [
+            GridItem(.flexible(), spacing: 10),
+            GridItem(.flexible(), spacing: 10)
+        ]
+
+        return VStack(alignment: .leading, spacing: 10) {
             HStack {
-                Text("2. 按需系统权限状态（自用非沙盒全功能模式）")
+                Text("2. 按需系统权限状态（任一权限未开启仅停用对应模块，不影响其余功能）")
                     .font(.headline)
                 Spacer()
                 Button("重启 Prism 生效") {
@@ -163,26 +168,34 @@ public struct OnboardingTakeoverView: View {
                 .controlSize(.small)
             }
 
-            GlassEffectContainer(spacing: 12) {
-                HStack(spacing: 12) {
-                    permissionPill(
-                        title: "屏幕录制与内录",
+            GlassEffectContainer(spacing: 10) {
+                LazyVGrid(columns: columns, spacing: 10) {
+                    permissionCard(
+                        icon: "rectangle.dashed.badge.record",
+                        title: "屏幕与系统音频录制",
+                        subtitle: "区域/多屏截图、长截图、窗口与内录声音",
                         granted: permissions.hasScreenCapture,
                         actionTitle: "授权"
                     ) {
                         permissions.requestScreenCaptureExplicitly()
                     }
 
-                    permissionPill(
-                        title: "辅助功能（自动粘贴）",
+                    permissionCard(
+                        icon: "hand.point.up.left.fill",
+                        title: "辅助功能",
+                        subtitle: "外接鼠标滚轮反转平滑、剪贴板回车自动粘贴",
                         granted: permissions.hasAccessibility,
                         actionTitle: "授权"
                     ) {
-                        _ = permissions.requestAccessibilityIfNeeded(prompt: true)
+                        if !permissions.requestAccessibilityIfNeeded(prompt: true) {
+                            permissions.openSystemSettingsPane("Privacy_Accessibility")
+                        }
                     }
 
-                    permissionPill(
-                        title: "输入监控（录屏按键回显）",
+                    permissionCard(
+                        icon: "keyboard",
+                        title: "输入监控",
+                        subtitle: "录屏时实时显示快捷键按键回显胶囊",
                         granted: permissions.hasInputMonitoring,
                         actionTitle: "授权"
                     ) {
@@ -190,31 +203,101 @@ public struct OnboardingTakeoverView: View {
                             permissions.openSystemSettingsPane("Privacy_ListenEvent")
                         }
                     }
+
+                    permissionCard(
+                        icon: "mic.fill",
+                        title: "麦克风",
+                        subtitle: "录屏讲解配音与实时音量电平表",
+                        granted: permissions.hasMicrophone,
+                        actionTitle: "授权"
+                    ) {
+                        Task { _ = await permissions.requestMicrophoneIfNeeded() }
+                    }
+
+                    permissionCard(
+                        icon: "video.fill",
+                        title: "摄像头",
+                        subtitle: "录屏人像画中画 (PiP) 悬浮窗",
+                        granted: permissions.hasCamera,
+                        actionTitle: "授权"
+                    ) {
+                        Task { _ = await permissions.requestCameraIfNeeded() }
+                    }
+
+                    permissionCard(
+                        icon: "bell.badge.fill",
+                        title: "系统通知",
+                        subtitle: "护眼休息、番茄钟完成与应用每日限额提醒",
+                        granted: permissions.hasNotifications,
+                        actionTitle: "授权"
+                    ) {
+                        Task { _ = await permissions.requestNotificationsExplicitly() }
+                    }
                 }
             }
+
+            HStack(spacing: 12) {
+                Image(systemName: "doc.on.clipboard.fill")
+                    .font(.title3)
+                    .foregroundStyle(.cyan)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("7. 剪贴板访问免弹窗引导（从其他 App 粘贴）")
+                        .font(.caption.weight(.semibold))
+                    Text("在「系统设置 → 隐私与安全性 → 从其他 App 粘贴」中将 Prism 设为「始终允许」，即可无感静默记录剪贴板。")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                }
+                Spacer()
+                Button("跳转系统设置") {
+                    permissions.openPasteboardSettings()
+                }
+                .buttonStyle(.glass)
+                .controlSize(.small)
+            }
+            .padding(12)
+            .prismGlassCard(cornerRadius: 12)
         }
     }
 
-    private func permissionPill(
+    private func permissionCard(
+        icon: String,
         title: String,
+        subtitle: String,
         granted: Bool,
         actionTitle: String,
         action: @escaping () -> Void
     ) -> some View {
-        HStack(spacing: 8) {
-            Image(systemName: granted ? "checkmark.circle.fill" : "exclamationmark.triangle.fill")
+        HStack(spacing: 10) {
+            Image(systemName: granted ? "checkmark.circle.fill" : icon)
+                .font(.title3)
                 .foregroundStyle(granted ? .green : .orange)
-            Text(title)
-                .font(.caption.weight(.medium))
-            if !granted {
+                .frame(width: 24)
+
+            VStack(alignment: .leading, spacing: 2) {
+                Text(title)
+                    .font(.caption.weight(.semibold))
+                    .lineLimit(1)
+                Text(subtitle)
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+            }
+
+            Spacer(minLength: 4)
+
+            if granted {
+                Text("已授权")
+                    .font(.caption2.weight(.semibold))
+                    .foregroundStyle(.green)
+            } else {
                 Button(actionTitle, action: action)
                     .buttonStyle(.glass)
                     .controlSize(.small)
             }
         }
         .padding(.horizontal, 12)
-        .padding(.vertical, 8)
-        .prismClearGlassCapsule(tint: granted ? .green : nil)
+        .padding(.vertical, 10)
+        .prismGlassCard(cornerRadius: 12)
     }
 
     private func binding(for category: FileAssociationManager.Category) -> Binding<Bool> {

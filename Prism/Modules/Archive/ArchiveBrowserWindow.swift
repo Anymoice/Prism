@@ -2,7 +2,7 @@ import AppKit
 import SwiftUI
 import UniformTypeIdentifiers
 
-/// Native Liquid Glass Archive Browser & Clean Compressor Window.
+/// Native Liquid Glass Archive Browser, Selective Extractor & Password-Protected ZIP Compressor.
 @MainActor
 public final class ArchiveCoordinator {
     public static let shared = ArchiveCoordinator()
@@ -13,7 +13,7 @@ public final class ArchiveCoordinator {
 
     public func handleOpenArchive(at url: URL) {
         guard PrismSettings.shared.isArchiveEnabled else { return }
-        if PrismSettings.shared.archiveDoubleClickAction == .smartExtract {
+        if PrismSettings.shared.archiveDoubleClickAction == .smartExtract && !ArchiveEngine.isArchiveEncrypted(url) {
             Task { @MainActor in
                 if let extracted = try? await ArchiveEngine.extractSmartly(archiveURL: url) {
                     NSWorkspace.shared.activateFileViewerSelecting([extracted])
@@ -30,9 +30,9 @@ public final class ArchiveCoordinator {
         let view = ArchiveWorkspaceView(initialArchiveURL: archiveURL)
         let controller = NSHostingController(rootView: view)
         let window = NSWindow(contentViewController: controller)
-        window.title = archiveURL?.lastPathComponent ?? "Prism 解压缩与清净归档"
+        window.title = archiveURL?.lastPathComponent ?? "Prism 解压缩、局部提取与加密归档"
         window.styleMask = [.titled, .closable, .resizable, .miniaturizable, .fullSizeContentView]
-        window.setContentSize(NSSize(width: 820, height: 540))
+        window.setContentSize(NSSize(width: 880, height: 570))
         window.center()
         openWindows.append(window)
         DockPolicyCoordinator.shared.registerRegularWindow(window)
@@ -43,9 +43,23 @@ public struct ArchiveWorkspaceView: View {
     @State private var currentArchiveURL: URL?
     @State private var nodes: [ArchiveEntryNode] = []
     @State private var selectedNodeID: ArchiveEntryNode.ID?
+    @State private var checkedEntryPaths: Set<String> = []
+    @State private var isEncryptedArchive: Bool = false
+    @State private var archivePassword: String = ""
+    @State private var showPasswordSheet: Bool = false
+    @State private var pendingExtractDestinationChoose: Bool = false
+    @State private var pendingSelectiveExtract: Bool = false
+
+    @State private var compressWithPassword: Bool = false
+    @State private var compressionPassword: String = ""
+    @State private var showEncryptCreateSheet: Bool = false
+    @State private var pendingSourcesToCompress: [URL] = []
+
     @State private var isBusy: Bool = false
     @State private var statusMessage: String?
     @State private var targetFormat: ArchiveEngine.ArchiveFormat = .zip
+
+    private let progress = ArchiveJobProgress.shared
 
     public init(initialArchiveURL: URL? = nil) {
         _currentArchiveURL = State(initialValue: initialArchiveURL)
@@ -53,11 +67,23 @@ public struct ArchiveWorkspaceView: View {
 
     public var body: some View {
         VStack(spacing: 0) {
+            if progress.isRunning {
+                liveProgressBanner
+            }
+
             if let archiveURL = currentArchiveURL {
                 archiveHeaderBar(for: archiveURL)
 
                 List(nodes, children: \.children, selection: $selectedNodeID) { node in
                     HStack(spacing: 10) {
+                        Button {
+                            toggleCheck(for: node)
+                        } label: {
+                            Image(systemName: checkedEntryPaths.contains(node.fullPath) ? "checkmark.square.fill" : "square")
+                                .foregroundStyle(checkedEntryPaths.contains(node.fullPath) ? Color.accentColor : .secondary)
+                        }
+                        .buttonStyle(.plain)
+
                         Image(systemName: node.isDirectory ? "folder.fill" : iconForFile(node.name))
                             .foregroundStyle(node.isDirectory ? .cyan : .secondary)
                         Text(node.name)
@@ -94,24 +120,37 @@ public struct ArchiveWorkspaceView: View {
                         Text(fmt.rawValue).tag(fmt)
                     }
                 }
-                .frame(width: 170)
+                .frame(width: 185)
+
+                if targetFormat == .zip {
+                    Toggle(isOn: $compressWithPassword) {
+                        Label("加密打包", systemImage: compressWithPassword ? "lock.fill" : "lock.open")
+                    }
+                }
 
                 Button {
                     pickFilesToCompress()
                 } label: {
-                    Label("清净打包", systemImage: "shippingbox.and.arrow.backward")
+                    Label(compressWithPassword && targetFormat == .zip ? "加密打包 ZIP" : "清净打包", systemImage: "shippingbox.and.arrow.backward")
                 }
             }
         }
         .dropDestination(for: URL.self) { urls, _ in
             guard let first = urls.first else { return false }
-            if FileAssociationManager.classifyFileCategory(for: first) == .archives && urls.count == 1 {
+            let isSplitPart = !ArchiveEngine.detectNumericSplitVolumes(for: first).isEmpty
+            if (FileAssociationManager.classifyFileCategory(for: first) == .archives || isSplitPart) && urls.count == 1 {
                 currentArchiveURL = first
                 loadArchiveEntries(first)
             } else {
-                compressDroppedFiles(urls)
+                initiateCompressionFlow(for: urls)
             }
             return true
+        }
+        .sheet(isPresented: $showPasswordSheet) {
+            archivePasswordPromptSheet
+        }
+        .sheet(isPresented: $showEncryptCreateSheet) {
+            encryptCreatePasswordSheet
         }
         .onAppear {
             if let url = currentArchiveURL {
@@ -120,15 +159,56 @@ public struct ArchiveWorkspaceView: View {
         }
     }
 
-    private func archiveHeaderBar(for url: URL) -> some View {
+    private var liveProgressBanner: some View {
         HStack(spacing: 12) {
-            Image(systemName: "doc.zipper")
+            ProgressView(value: progress.fractionCompleted)
+                .frame(width: 180)
+            Text("\(Int(progress.fractionCompleted * 100))% · \(progress.statusText)")
+                .font(.caption.monospacedDigit())
+                .foregroundStyle(.secondary)
+                .lineLimit(1)
+            Spacer()
+            Button("取消任务") {
+                progress.cancelCurrentJob()
+                isBusy = false
+            }
+            .buttonStyle(.glass)
+            .controlSize(.small)
+        }
+        .padding(.horizontal, 16)
+        .padding(.vertical, 8)
+        .background(.ultraThinMaterial)
+    }
+
+    private func archiveHeaderBar(for url: URL) -> some View {
+        let splitCount = ArchiveEngine.detectNumericSplitVolumes(for: url).count
+
+        return HStack(spacing: 12) {
+            Image(systemName: isEncryptedArchive ? "lock.doc.fill" : "doc.zipper")
                 .font(.title2)
-                .foregroundStyle(.cyan)
+                .foregroundStyle(isEncryptedArchive ? .orange : .cyan)
 
             VStack(alignment: .leading, spacing: 2) {
-                Text(url.lastPathComponent)
-                    .font(.headline)
+                HStack(spacing: 6) {
+                    Text(url.lastPathComponent)
+                        .font(.headline)
+                    if isEncryptedArchive {
+                        Text("已加密")
+                            .font(.caption2.bold())
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 2)
+                            .background(Capsule().fill(Color.orange.opacity(0.2)))
+                            .foregroundStyle(.orange)
+                    }
+                    if splitCount >= 2 {
+                        Text("分卷共 \(splitCount) 包")
+                            .font(.caption2.bold())
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 2)
+                            .background(Capsule().fill(Color.cyan.opacity(0.2)))
+                            .foregroundStyle(.cyan)
+                    }
+                }
                 Text(statusMessage ?? url.deletingLastPathComponent().path)
                     .font(.caption)
                     .foregroundStyle(.secondary)
@@ -137,26 +217,101 @@ public struct ArchiveWorkspaceView: View {
 
             Spacer()
 
-            if isBusy {
-                ProgressView()
-                    .controlSize(.small)
+            if !checkedEntryPaths.isEmpty {
+                Button("清空勾选") {
+                    checkedEntryPaths.removeAll()
+                }
+                .buttonStyle(.plain)
+                .font(.caption)
+                .foregroundStyle(.secondary)
             }
 
             GlassEffectContainer(spacing: 8) {
                 HStack(spacing: 8) {
+                    if !checkedEntryPaths.isEmpty {
+                        Button("仅解压所选 (\(checkedEntryPaths.count) 项)...") {
+                            extractSelected(url)
+                        }
+                        .buttonStyle(.glassProminent)
+                        .tint(.cyan)
+                    }
+
                     Button("智能解压到同目录") {
                         extractAll(url, chooseDestination: false)
                     }
                     .buttonStyle(.glassProminent)
+                    .disabled(progress.isRunning)
 
                     Button("解压到...") {
                         extractAll(url, chooseDestination: true)
                     }
                     .buttonStyle(.glass)
+                    .disabled(progress.isRunning)
                 }
             }
         }
         .padding(14)
+    }
+
+    private var archivePasswordPromptSheet: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            Label("输入压缩包解压密码", systemImage: "key.fill")
+                .font(.headline)
+            Text("检测到此压缩包受密码保护，密码仅在本地内存用于当次解压，不会上传或明文落盘。")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+
+            SecureField("请输入解压密码...", text: $archivePassword)
+                .textFieldStyle(.roundedBorder)
+
+            HStack {
+                Spacer()
+                Button("取消") {
+                    showPasswordSheet = false
+                }
+                Button("解锁并解压") {
+                    showPasswordSheet = false
+                    guard let url = currentArchiveURL else { return }
+                    if pendingSelectiveExtract {
+                        extractSelected(url, providedPassword: archivePassword)
+                    } else {
+                        extractAll(url, chooseDestination: pendingExtractDestinationChoose, providedPassword: archivePassword)
+                    }
+                }
+                .buttonStyle(.borderedProminent)
+                .disabled(archivePassword.isEmpty)
+            }
+        }
+        .padding(20)
+        .frame(width: 380)
+    }
+
+    private var encryptCreatePasswordSheet: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            Label("设置加密 ZIP 压缩包密码", systemImage: "lock.shield.fill")
+                .font(.headline)
+            Text("将创建受密码保护的清净 ZIP 归档（自动剔除 .DS_Store 与 __MACOSX）。")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+
+            SecureField("请输入打包密码...", text: $compressionPassword)
+                .textFieldStyle(.roundedBorder)
+
+            HStack {
+                Spacer()
+                Button("取消") {
+                    showEncryptCreateSheet = false
+                }
+                Button("继续选择保存位置") {
+                    showEncryptCreateSheet = false
+                    compressDroppedFiles(pendingSourcesToCompress, password: compressionPassword)
+                }
+                .buttonStyle(.borderedProminent)
+                .disabled(compressionPassword.isEmpty)
+            }
+        }
+        .padding(20)
+        .frame(width: 380)
     }
 
     private var dropZoneEmptyState: some View {
@@ -165,10 +320,10 @@ public struct ArchiveWorkspaceView: View {
                 .font(.system(size: 56))
                 .foregroundStyle(.cyan)
 
-            Text("拖入压缩包免解压浏览，或拖入任意文件/文件夹清净打包")
+            Text("拖入压缩包/分卷 (.001) 免解压浏览，或拖入任意文件清净/加密打包")
                 .font(.title3.weight(.semibold))
 
-            Text("自动防散落创建目录 · 自动修复 Windows GBK 中文文件名乱码 · 压缩默认剔除 .DS_Store 与 __MACOSX")
+            Text("支持勾选局部提取 · 支持密码加密 ZIP 解锁与打包 · 自动修复 Windows GBK 乱码 · 防路径穿越与解压炸弹")
                 .font(.caption)
                 .foregroundStyle(.secondary)
 
@@ -198,13 +353,25 @@ public struct ArchiveWorkspaceView: View {
         .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
 
+    private func toggleCheck(for node: ArchiveEntryNode) {
+        if checkedEntryPaths.contains(node.fullPath) {
+            checkedEntryPaths.remove(node.fullPath)
+        } else {
+            checkedEntryPaths.insert(node.fullPath)
+        }
+    }
+
     private func loadArchiveEntries(_ url: URL) {
         isBusy = true
+        checkedEntryPaths.removeAll()
+        archivePassword = ""
+        isEncryptedArchive = ArchiveEngine.isArchiveEncrypted(url)
         statusMessage = "正在读取归档目录结构..."
         Task { @MainActor in
             do {
                 nodes = try await ArchiveEngine.listEntries(in: url)
-                statusMessage = "免解压载入完成，共 \(nodes.count) 个顶层项"
+                let encTip = isEncryptedArchive ? "（加密归档，解压时将提示输入密码）" : ""
+                statusMessage = "免解压载入完成，共 \(nodes.count) 个顶层项\(encTip)"
             } catch {
                 statusMessage = error.localizedDescription
             }
@@ -212,7 +379,15 @@ public struct ArchiveWorkspaceView: View {
         }
     }
 
-    private func extractAll(_ url: URL, chooseDestination: Bool) {
+    private func extractAll(_ url: URL, chooseDestination: Bool, providedPassword: String? = nil) {
+        let pwd = providedPassword ?? (archivePassword.isEmpty ? nil : archivePassword)
+        if isEncryptedArchive && (pwd == nil || pwd?.isEmpty == true) {
+            pendingSelectiveExtract = false
+            pendingExtractDestinationChoose = chooseDestination
+            showPasswordSheet = true
+            return
+        }
+
         var destParent: URL? = nil
         if chooseDestination {
             let panel = NSOpenPanel()
@@ -228,9 +403,57 @@ public struct ArchiveWorkspaceView: View {
         statusMessage = "正在智能防散落解压..."
         Task { @MainActor in
             do {
-                let outURL = try await ArchiveEngine.extractSmartly(archiveURL: url, destinationParent: destParent)
+                let outURL = try await ArchiveEngine.extractSmartly(
+                    archiveURL: url,
+                    destinationParent: destParent,
+                    password: pwd
+                )
                 statusMessage = "已解压至 \(outURL.lastPathComponent)"
                 NSWorkspace.shared.activateFileViewerSelecting([outURL])
+            } catch ArchiveEngine.EngineError.passwordRequired, ArchiveEngine.EngineError.wrongPassword {
+                statusMessage = "需要正确密码才能解压"
+                pendingSelectiveExtract = false
+                pendingExtractDestinationChoose = chooseDestination
+                showPasswordSheet = true
+            } catch {
+                statusMessage = error.localizedDescription
+            }
+            isBusy = false
+        }
+    }
+
+    private func extractSelected(_ url: URL, providedPassword: String? = nil) {
+        guard !checkedEntryPaths.isEmpty else { return }
+        let pwd = providedPassword ?? (archivePassword.isEmpty ? nil : archivePassword)
+        if isEncryptedArchive && (pwd == nil || pwd?.isEmpty == true) {
+            pendingSelectiveExtract = true
+            showPasswordSheet = true
+            return
+        }
+
+        let panel = NSOpenPanel()
+        panel.canChooseFiles = false
+        panel.canChooseDirectories = true
+        panel.canCreateDirectories = true
+        panel.prompt = "提取所选 \(checkedEntryPaths.count) 项到此处"
+        guard panel.runModal() == .OK, let targetDir = panel.url else { return }
+
+        let targets = Array(checkedEntryPaths)
+        isBusy = true
+        statusMessage = "正在局部提取 \(targets.count) 项..."
+        Task { @MainActor in
+            do {
+                let out = try await ArchiveEngine.extractSelectedEntries(
+                    archiveURL: url,
+                    entryPaths: targets,
+                    destinationDir: targetDir,
+                    password: pwd
+                )
+                statusMessage = "已局部提取 \(targets.count) 项到 \(out.lastPathComponent)"
+                NSWorkspace.shared.activateFileViewerSelecting([out])
+            } catch ArchiveEngine.EngineError.passwordRequired, ArchiveEngine.EngineError.wrongPassword {
+                pendingSelectiveExtract = true
+                showPasswordSheet = true
             } catch {
                 statusMessage = error.localizedDescription
             }
@@ -244,8 +467,15 @@ public struct ArchiveWorkspaceView: View {
             defer { isBusy = false }
             guard let tempURL = try? await ArchiveEngine.extractSingleEntry(
                 archiveURL: archiveURL,
-                entryPath: node.fullPath
-            ) else { return }
+                entryPath: node.fullPath,
+                password: archivePassword.isEmpty ? nil : archivePassword
+            ) else {
+                if isEncryptedArchive && archivePassword.isEmpty {
+                    pendingSelectiveExtract = false
+                    showPasswordSheet = true
+                }
+                return
+            }
 
             switch FileAssociationManager.classifyFileCategory(for: tempURL) {
             case .images:
@@ -276,11 +506,21 @@ public struct ArchiveWorkspaceView: View {
         panel.allowsMultipleSelection = true
         panel.prompt = "打包所选项目"
         if panel.runModal() == .OK, !panel.urls.isEmpty {
-            compressDroppedFiles(panel.urls)
+            initiateCompressionFlow(for: panel.urls)
         }
     }
 
-    private func compressDroppedFiles(_ urls: [URL]) {
+    private func initiateCompressionFlow(for urls: [URL]) {
+        if targetFormat == .zip && compressWithPassword {
+            pendingSourcesToCompress = urls
+            compressionPassword = ""
+            showEncryptCreateSheet = true
+        } else {
+            compressDroppedFiles(urls, password: nil)
+        }
+    }
+
+    private func compressDroppedFiles(_ urls: [URL], password: String?) {
         guard let first = urls.first else { return }
         let savePanel = NSSavePanel()
         let base = urls.count == 1 ? first.deletingPathExtension().lastPathComponent : "Archive"
@@ -288,16 +528,19 @@ public struct ArchiveWorkspaceView: View {
         guard savePanel.runModal() == .OK, let dest = savePanel.url else { return }
 
         isBusy = true
-        statusMessage = "正在清净打包（剔除 .DS_Store / __MACOSX）..."
+        statusMessage = (password?.isEmpty == false)
+            ? "正在创建密码保护的清净 ZIP..."
+            : "正在清净打包（剔除 .DS_Store / __MACOSX）..."
         Task { @MainActor in
             do {
                 try await ArchiveEngine.createCleanArchive(
                     sources: urls,
                     destinationURL: dest,
                     format: targetFormat,
-                    stripMacMetadata: PrismSettings.shared.stripMacMetadataOnCompress
+                    stripMacMetadata: PrismSettings.shared.stripMacMetadataOnCompress,
+                    password: password
                 )
-                statusMessage = "已生成清净压缩包：\(dest.lastPathComponent)"
+                statusMessage = "已生成压缩包：\(dest.lastPathComponent)"
                 NSWorkspace.shared.activateFileViewerSelecting([dest])
             } catch {
                 statusMessage = error.localizedDescription

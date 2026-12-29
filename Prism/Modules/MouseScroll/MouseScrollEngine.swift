@@ -1,10 +1,11 @@
 import AppKit
+import Carbon
 import CoreGraphics
 import Foundation
 import Observation
 
-/// Configuration snapshot read lock-free / under minimal spinlock inside the `CGEventTap` callback
-/// so wheel event handling stays well below 1 ms latency.
+/// Configuration snapshot read under minimal lock inside the `CGEventTap` callback
+/// so wheel & side-button event handling stays well below 0.5 ms latency.
 public struct MouseScrollConfigSnapshot: Sendable {
     public var isEnabled: Bool
     public var isPaused: Bool
@@ -14,7 +15,11 @@ public struct MouseScrollConfigSnapshot: Sendable {
     public var stepSize: Double
     public var speed: Double
     public var inertiaDuration: Double
+    public var shiftHorizontalEnabled: Bool
+    public var optionFlywheelEnabled: Bool
+    public var sideButtonMode: PrismSettings.MouseSideButtonMode
     public var excludedBundleIDs: Set<String>
+    public var appProfiles: [String: PrismSettings.MouseScrollAppProfile]
     public var currentFrontBundleID: String
 
     public init(
@@ -26,7 +31,11 @@ public struct MouseScrollConfigSnapshot: Sendable {
         stepSize: Double = 36.0,
         speed: Double = 1.0,
         inertiaDuration: Double = 0.28,
+        shiftHorizontalEnabled: Bool = true,
+        optionFlywheelEnabled: Bool = true,
+        sideButtonMode: PrismSettings.MouseSideButtonMode = .passthrough,
         excludedBundleIDs: Set<String> = [],
+        appProfiles: [String: PrismSettings.MouseScrollAppProfile] = [:],
         currentFrontBundleID: String = ""
     ) {
         self.isEnabled = isEnabled
@@ -37,12 +46,16 @@ public struct MouseScrollConfigSnapshot: Sendable {
         self.stepSize = stepSize
         self.speed = speed
         self.inertiaDuration = inertiaDuration
+        self.shiftHorizontalEnabled = shiftHorizontalEnabled
+        self.optionFlywheelEnabled = optionFlywheelEnabled
+        self.sideButtonMode = sideButtonMode
         self.excludedBundleIDs = excludedBundleIDs
+        self.appProfiles = appProfiles
         self.currentFrontBundleID = currentFrontBundleID
     }
 }
 
-/// Pure, unit-testable wheel event classification & impulse calculation helper.
+/// Pure, unit-testable wheel event classification, modifier transformation & per-app impulse calculation helper.
 public enum MouseScrollMath {
     /// Unique `eventSourceUserData` tag marking synthetic smooth-scroll events emitted by Prism.
     public static let syntheticEventTag: Int64 = 0x5052_534D // 'PRSM'
@@ -53,20 +66,43 @@ public enum MouseScrollMath {
         return isContinuous == 0
     }
 
-    /// Computes signed pixel impulse `(dy, dx)` for a mouse wheel notch given config.
+    public static func effectiveSmoothEnabled(for config: MouseScrollConfigSnapshot) -> Bool {
+        if !config.currentFrontBundleID.isEmpty,
+           let override = config.appProfiles[config.currentFrontBundleID]?.smoothOverride {
+            return override
+        }
+        return config.smoothEnabled
+    }
+
+    /// Computes signed pixel impulse `(dy, dx)` for a mouse wheel notch given global & per-app config plus modifier keys.
     public static func computeImpulse(
         rawDeltaY: Double,
         rawDeltaX: Double,
+        shiftHeld: Bool = false,
+        optionHeld: Bool = false,
         config: MouseScrollConfigSnapshot
     ) -> (dy: Double, dx: Double)? {
         guard config.isEnabled, !config.isPaused else { return nil }
-        if !config.currentFrontBundleID.isEmpty && config.excludedBundleIDs.contains(config.currentFrontBundleID) {
-            return nil
+        if !config.currentFrontBundleID.isEmpty {
+            if config.excludedBundleIDs.contains(config.currentFrontBundleID) {
+                return nil
+            }
+            if config.appProfiles[config.currentFrontBundleID]?.isExcluded == true {
+                return nil
+            }
         }
+
+        let appMult = config.appProfiles[config.currentFrontBundleID]?.speedMultiplier ?? 1.0
+        let flywheelMult = (optionHeld && config.optionFlywheelEnabled) ? 3.0 : 1.0
+        let scale = config.stepSize * config.speed * appMult * flywheelMult
 
         let signY: Double = config.reverseVertical ? -1.0 : 1.0
         let signX: Double = config.reverseHorizontal ? -1.0 : 1.0
-        let scale = config.stepSize * config.speed
+
+        // Shift + Vertical Wheel -> Horizontal Scroll
+        if shiftHeld && config.shiftHorizontalEnabled && rawDeltaX == 0 && rawDeltaY != 0 {
+            return (0, rawDeltaY * signY * scale)
+        }
 
         return (rawDeltaY * signY * scale, rawDeltaX * signX * scale)
     }
@@ -97,7 +133,6 @@ private final class MouseScrollRuntime: @unchecked Sendable {
     func enqueueSmoothDelta(dy: Double, dx: Double) {
         var shouldStartTimer = false
         lock.withLock {
-            // Reset momentum if user reverses scroll direction sharply
             if (remainingY > 0 && dy < 0) || (remainingY < 0 && dy > 0) {
                 remainingY = 0
             }
@@ -145,7 +180,6 @@ private final class MouseScrollRuntime: @unchecked Sendable {
 
         lock.withLock {
             let inertia = max(config.inertiaDuration, 0.06)
-            // Exponential decay fraction per 8.33ms frame
             let factor = min(max(0.008333 / (inertia * 0.28), 0.08), 0.65)
             emitY = remainingY * factor
             emitX = remainingX * factor
@@ -184,12 +218,24 @@ private final class MouseScrollRuntime: @unchecked Sendable {
         ev.setIntegerValueField(.eventSourceUserData, value: MouseScrollMath.syntheticEventTag)
         ev.post(tap: .cghidEventTap)
     }
+
+    func postCommandBracketNavigation(isBack: Bool) {
+        let src = CGEventSource(stateID: .combinedSessionState)
+        let key = CGKeyCode(isBack ? kVK_ANSI_LeftBracket : kVK_ANSI_RightBracket)
+        let down = CGEvent(keyboardEventSource: src, virtualKey: key, keyDown: true)
+        down?.flags = .maskCommand
+        let up = CGEvent(keyboardEventSource: src, virtualKey: key, keyDown: false)
+        up?.flags = .maskCommand
+        down?.post(tap: .cghidEventTap)
+        up?.post(tap: .cghidEventTap)
+    }
 }
 
-/// Module 8: 100% Independent Native macOS Mouse Scroll Enhancer (`CGEventTap`).
+/// Module 8: 100% Independent Native macOS Mouse Scroll & Side-Button Enhancer (`CGEventTap`).
 /// - Reverses ONLY discrete mouse wheel direction (leaves Trackpad / Magic Mouse completely untouched).
 /// - Independent Vertical & Horizontal axis reversal + smooth 120Hz pixel scrolling.
-/// - Per-app exclusion list + 1-click pause + automatic recovery if macOS disables the tap on timeout.
+/// - `Shift + Wheel` horizontal scroll, `Option + Wheel` 3x flywheel boost, and Side Button 4/5 mapping.
+/// - Per-app speed multiplier, smooth override, or exclusion + automatic recovery on `tapDisabledByTimeout`.
 @MainActor
 @Observable
 public final class MouseScrollEngine {
@@ -221,6 +267,11 @@ public final class MouseScrollEngine {
     public func pushConfigSnapshot() {
         let s = PrismSettings.shared
         let front = NSWorkspace.shared.frontmostApplication?.bundleIdentifier ?? ""
+        var profileDict: [String: PrismSettings.MouseScrollAppProfile] = [:]
+        for p in s.mouseScrollAppProfiles {
+            profileDict[p.bundleID] = p
+        }
+
         runtime.updateConfig(
             MouseScrollConfigSnapshot(
                 isEnabled: s.isMouseScrollEnabled,
@@ -231,7 +282,11 @@ public final class MouseScrollEngine {
                 stepSize: s.mouseScrollStepSize,
                 speed: s.mouseScrollSpeed,
                 inertiaDuration: s.mouseScrollInertiaDuration,
+                shiftHorizontalEnabled: s.mouseScrollShiftHorizontalEnabled,
+                optionFlywheelEnabled: s.mouseScrollOptionFlywheelEnabled,
+                sideButtonMode: s.mouseScrollSideButtonMode,
                 excludedBundleIDs: Set(s.mouseScrollExcludedBundleIDs),
+                appProfiles: profileDict,
                 currentFrontBundleID: front
             )
         )
@@ -243,25 +298,64 @@ public final class MouseScrollEngine {
             return
         }
         guard PermissionsCenter.shared.hasAccessibility else {
-            lastStatusMessage = "需要辅助功能权限才能接管鼠标滚轮"
+            lastStatusMessage = "需要辅助功能权限才能接管鼠标滚轮与侧键"
             return
         }
 
         pushConfigSnapshot()
 
-        let mask: CGEventMask = (1 << CGEventType.scrollWheel.rawValue)
+        let mask: CGEventMask =
+            (1 << CGEventType.scrollWheel.rawValue) |
+            (1 << CGEventType.otherMouseDown.rawValue)
         let refcon = Unmanaged.passUnretained(runtime).toOpaque()
 
         let callback: CGEventTapCallBack = { _, type, event, userInfo in
             guard let userInfo else { return Unmanaged.passUnretained(event) }
             let rt = Unmanaged<MouseScrollRuntime>.fromOpaque(userInfo).takeUnretainedValue()
 
-            // Automatic recovery on macOS CGEventTap timeout!
             if type == .tapDisabledByTimeout || type == .tapDisabledByUserInput {
                 if let tap = rt.eventTap {
                     CGEvent.tapEnable(tap: tap, enable: true)
                 }
                 return Unmanaged.passUnretained(event)
+            }
+
+            let cfg = rt.lock.withLock { rt.config }
+            guard cfg.isEnabled, !cfg.isPaused else {
+                return Unmanaged.passUnretained(event)
+            }
+
+            // External Mouse Side Buttons (Button 3 = Back / Side 4, Button 4 = Forward / Side 5)
+            if type == .otherMouseDown {
+                guard cfg.sideButtonMode != .passthrough else {
+                    return Unmanaged.passUnretained(event)
+                }
+                if !cfg.currentFrontBundleID.isEmpty &&
+                   (cfg.excludedBundleIDs.contains(cfg.currentFrontBundleID) ||
+                    cfg.appProfiles[cfg.currentFrontBundleID]?.isExcluded == true) {
+                    return Unmanaged.passUnretained(event)
+                }
+                let btn = event.getIntegerValueField(.mouseEventButtonNumber)
+                guard btn == 3 || btn == 4 else {
+                    return Unmanaged.passUnretained(event)
+                }
+                switch cfg.sideButtonMode {
+                case .passthrough:
+                    return Unmanaged.passUnretained(event)
+                case .browserBackForward:
+                    rt.postCommandBracketNavigation(isBack: btn == 3)
+                    return nil
+                case .prismCaptureAndClipboard:
+                    let triggerCapture = (btn == 3)
+                    Task { @MainActor in
+                        if triggerCapture {
+                            ScreenshotCoordinator.shared.startCapture(mode: .interactiveArea)
+                        } else {
+                            ClipboardService.shared.toggleQuickPanel()
+                        }
+                    }
+                    return nil
+                }
             }
 
             guard type == .scrollWheel else {
@@ -274,29 +368,42 @@ public final class MouseScrollEngine {
                 return Unmanaged.passUnretained(event)
             }
 
-            let cfg = rt.lock.withLock { rt.config }
             let rawY = event.getDoubleValueField(.scrollWheelEventFixedPtDeltaAxis1)
             let rawX = event.getDoubleValueField(.scrollWheelEventFixedPtDeltaAxis2)
+            let flags = event.flags
+            let shiftHeld = flags.contains(.maskShift)
+            let optionHeld = flags.contains(.maskAlternate)
 
-            guard let impulse = MouseScrollMath.computeImpulse(rawDeltaY: rawY, rawDeltaX: rawX, config: cfg) else {
+            guard let impulse = MouseScrollMath.computeImpulse(
+                rawDeltaY: rawY,
+                rawDeltaX: rawX,
+                shiftHeld: shiftHeld,
+                optionHeld: optionHeld,
+                config: cfg
+            ) else {
                 return Unmanaged.passUnretained(event)
             }
 
-            if cfg.smoothEnabled {
+            if MouseScrollMath.effectiveSmoothEnabled(for: cfg) {
                 rt.enqueueSmoothDelta(dy: impulse.dy, dx: impulse.dx)
-                // Suppress original stepped wheel event; smooth 120Hz pixel stream replaces it
                 return nil
             } else {
-                // Direct crisp axis reversal without smooth interpolation
-                if cfg.reverseVertical {
-                    let y = event.getIntegerValueField(.scrollWheelEventDeltaAxis1)
-                    event.setIntegerValueField(.scrollWheelEventDeltaAxis1, value: -y)
-                    event.setDoubleValueField(.scrollWheelEventFixedPtDeltaAxis1, value: -rawY)
-                }
-                if cfg.reverseHorizontal {
-                    let x = event.getIntegerValueField(.scrollWheelEventDeltaAxis2)
-                    event.setIntegerValueField(.scrollWheelEventDeltaAxis2, value: -x)
-                    event.setDoubleValueField(.scrollWheelEventFixedPtDeltaAxis2, value: -rawX)
+                let signY: Int64 = cfg.reverseVertical ? -1 : 1
+                let signX: Int64 = cfg.reverseHorizontal ? -1 : 1
+                let mult: Int64 = (optionHeld && cfg.optionFlywheelEnabled) ? 3 : 1
+                let y = event.getIntegerValueField(.scrollWheelEventDeltaAxis1)
+                let x = event.getIntegerValueField(.scrollWheelEventDeltaAxis2)
+
+                if shiftHeld && cfg.shiftHorizontalEnabled && x == 0 && y != 0 {
+                    event.setIntegerValueField(.scrollWheelEventDeltaAxis1, value: 0)
+                    event.setDoubleValueField(.scrollWheelEventFixedPtDeltaAxis1, value: 0)
+                    event.setIntegerValueField(.scrollWheelEventDeltaAxis2, value: y * signY * mult)
+                    event.setDoubleValueField(.scrollWheelEventFixedPtDeltaAxis2, value: rawY * Double(signY * mult))
+                } else {
+                    event.setIntegerValueField(.scrollWheelEventDeltaAxis1, value: y * signY * mult)
+                    event.setDoubleValueField(.scrollWheelEventFixedPtDeltaAxis1, value: rawY * Double(signY * mult))
+                    event.setIntegerValueField(.scrollWheelEventDeltaAxis2, value: x * signX * mult)
+                    event.setDoubleValueField(.scrollWheelEventFixedPtDeltaAxis2, value: rawX * Double(signX * mult))
                 }
                 return Unmanaged.passUnretained(event)
             }
@@ -322,7 +429,7 @@ public final class MouseScrollEngine {
         runtime.eventTap = tap
         self.runLoopSource = source
         self.isTapActive = true
-        self.lastStatusMessage = "运行中（仅接管外接鼠标滚轮，不影响触控板）"
+        self.lastStatusMessage = "运行中（仅接管外接鼠标滚轮与侧键，完全放行触控板）"
     }
 
     public func stop() {

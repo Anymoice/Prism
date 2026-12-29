@@ -1,12 +1,11 @@
 import AppKit
 import SwiftUI
 
-/// Two-pane Liquid Glass Clipboard Center designed to match the exact visual hierarchy:
-/// - Top search capsule + count pill + clear/settings buttons
-/// - Category filter pills (全部 / 收藏 / 文本 / 图片 / 文件) + Source App dropdown + Target App indicator
-/// - Left scrollable list with source app icon + type corner badge + 原格式 pill + ⌘1-9 + relative time
-/// - Right rich detail preview pane (Link domain card + Open in Browser, Image preview + Pin/OCR, Color swatch, File reveal)
-/// - Full keyboard shortcuts: ↑↓ select, ↩ paste original, ⌥↩ paste plain, ⌘1-9 quick paste, ⌘P favorite, ⌘⌫ delete, Tab switch tab, Esc close
+/// Two-pane Liquid Glass Clipboard & Snippets Center:
+/// - Top search capsule (searches text, link, #HEX, source app, AND silent Vision OCR text inside copied images!)
+/// - Category filter pills (`全部 / 收藏 / 文本 / 图片 / 文件 / 短语`) + Source App dropdown + Target App indicator
+/// - Full AES-256-GCM decrypted image & RTF rendering + inline image OCR preview
+/// - Built-in **Snippets (`短语`)** template manager supporting `{{date}}`, `{{time}}`, `{{datetime}}`, `{{clipboard}}`, `{{uuid}}`
 public struct ClipboardQuickPanelView: View {
     private let service = ClipboardService.shared
 
@@ -19,6 +18,11 @@ public struct ClipboardQuickPanelView: View {
     @State private var selectedFilter: FilterTab = .all
     @State private var selectedSourceApp: String? = nil
     @State private var selectedID: String?
+    @State private var selectedSnippetID: String?
+    @State private var draftSnippetTitle: String = ""
+    @State private var draftSnippetKeyword: String = ""
+    @State private var draftSnippetContent: String = ""
+    @State private var isCreatingNewSnippet: Bool = false
     @State private var isMultiSelectMode: Bool = false
     @State private var multiSelectedIDs: [String] = []
     @State private var transformedPreviewText: String? = nil
@@ -31,6 +35,7 @@ public struct ClipboardQuickPanelView: View {
         case text = "文本"
         case image = "图片"
         case file = "文件"
+        case snippets = "短语"
 
         public var id: String { rawValue }
     }
@@ -56,6 +61,7 @@ public struct ClipboardQuickPanelView: View {
             case .text: matchesTab = (item.kind == .text || item.kind == .link || item.kind == .color)
             case .image: matchesTab = (item.kind == .image)
             case .file: matchesTab = (item.kind == .file)
+            case .snippets: return false
             }
             guard matchesTab else { return false }
 
@@ -67,8 +73,19 @@ public struct ClipboardQuickPanelView: View {
             guard !trimmed.isEmpty else { return true }
             if item.previewTitle.localizedCaseInsensitiveContains(trimmed) { return true }
             if let body = item.textContent, body.localizedCaseInsensitiveContains(trimmed) { return true }
+            if let ocr = item.ocrText, ocr.localizedCaseInsensitiveContains(trimmed) { return true }
             if let app = item.sourceAppName, app.localizedCaseInsensitiveContains(trimmed) { return true }
             return false
+        }
+    }
+
+    private var filteredSnippets: [ClipboardSnippet] {
+        let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return service.snippets }
+        return service.snippets.filter { s in
+            s.title.localizedCaseInsensitiveContains(trimmed) ||
+            s.keyword.localizedCaseInsensitiveContains(trimmed) ||
+            s.content.localizedCaseInsensitiveContains(trimmed)
         }
     }
 
@@ -77,6 +94,13 @@ public struct ClipboardQuickPanelView: View {
             return found
         }
         return filteredItems.first
+    }
+
+    private var selectedSnippet: ClipboardSnippet? {
+        if let selectedSnippetID, let found = filteredSnippets.first(where: { $0.id == selectedSnippetID }) {
+            return found
+        }
+        return filteredSnippets.first
     }
 
     public var body: some View {
@@ -93,14 +117,19 @@ public struct ClipboardQuickPanelView: View {
             Divider()
                 .opacity(0.35)
 
-            HStack(spacing: 12) {
-                leftListPane
-                    .frame(minWidth: 330, idealWidth: 365, maxWidth: 400)
+            if selectedFilter == .snippets {
+                snippetsSplitWorkspace
+                    .padding(14)
+            } else {
+                HStack(spacing: 12) {
+                    leftListPane
+                        .frame(minWidth: 330, idealWidth: 365, maxWidth: 400)
 
-                rightDetailPane
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    rightDetailPane
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                }
+                .padding(14)
             }
-            .padding(14)
 
             Divider()
                 .opacity(0.35)
@@ -113,6 +142,9 @@ public struct ClipboardQuickPanelView: View {
             if selectedID == nil {
                 selectedID = filteredItems.first?.id
             }
+            if selectedSnippetID == nil, let firstSnip = service.snippets.first {
+                selectSnippetForEdit(firstSnip)
+            }
             isSearchFocused = true
         }
         .onChange(of: filteredItems.map(\.id)) { _, ids in
@@ -123,14 +155,28 @@ public struct ClipboardQuickPanelView: View {
             }
         }
         .onKeyPress(.downArrow) {
-            moveSelection(delta: 1)
+            if selectedFilter == .snippets {
+                moveSnippetSelection(delta: 1)
+            } else {
+                moveSelection(delta: 1)
+            }
             return .handled
         }
         .onKeyPress(.upArrow) {
-            moveSelection(delta: -1)
+            if selectedFilter == .snippets {
+                moveSnippetSelection(delta: -1)
+            } else {
+                moveSelection(delta: -1)
+            }
             return .handled
         }
         .onKeyPress(.return) {
+            if selectedFilter == .snippets {
+                guard !isCreatingNewSnippet, let snip = selectedSnippet else { return .ignored }
+                onClose?()
+                service.expandAndPasteSnippet(snip)
+                return .handled
+            }
             guard let entry = selectedEntry else { return .ignored }
             let isOption = NSEvent.modifierFlags.contains(.option)
             triggerPaste(entry: entry, plainOnly: isOption)
@@ -156,7 +202,7 @@ public struct ClipboardQuickPanelView: View {
                     .foregroundStyle(.blue)
                     .font(.system(size: 14, weight: .semibold))
 
-                TextField("搜索剪贴板文字、链接、#HEX 色值、文件名或来源应用...", text: $query)
+                TextField("搜索文字、图片内静默 OCR 文字、链接、#HEX 色值或快捷短语...", text: $query)
                     .textFieldStyle(.plain)
                     .font(.system(size: 13.5))
                     .focused($isSearchFocused)
@@ -178,7 +224,7 @@ public struct ClipboardQuickPanelView: View {
                     .fill(.primary.opacity(0.08))
             )
 
-            Text("共 \(service.items.count) 条")
+            Text(selectedFilter == .snippets ? "短语 \(service.snippets.count)" : "共 \(service.items.count) 条")
                 .font(.system(size: 12, weight: .semibold))
                 .foregroundStyle(.blue)
                 .padding(.horizontal, 12)
@@ -212,40 +258,50 @@ public struct ClipboardQuickPanelView: View {
                 .help("FIFO 粘贴队列：按顺序逐条粘贴")
             }
 
-            Button {
-                isMultiSelectMode.toggle()
-                if !isMultiSelectMode {
-                    multiSelectedIDs.removeAll()
-                }
-            } label: {
-                Image(systemName: isMultiSelectMode ? "checklist.checked" : "checklist")
-                    .frame(width: 28, height: 28)
-            }
-            .buttonStyle(.glass)
-            .tint(isMultiSelectMode ? .accentColor : nil)
-            .help("多选合并粘贴模式")
-
-            if isMultiSelectMode && !multiSelectedIDs.isEmpty {
-                Button("合并粘贴(\(multiSelectedIDs.count))") {
-                    let chosen = multiSelectedIDs.compactMap { id in
-                        service.items.first(where: { $0.id == id })
-                    }
-                    isMultiSelectMode = false
-                    multiSelectedIDs.removeAll()
-                    service.pasteMergedText(entries: chosen)
+            if selectedFilter == .snippets {
+                Button {
+                    startCreatingSnippet()
+                } label: {
+                    Label("新建短语", systemImage: "plus")
                 }
                 .buttonStyle(.glassProminent)
                 .controlSize(.small)
-            }
+            } else {
+                Button {
+                    isMultiSelectMode.toggle()
+                    if !isMultiSelectMode {
+                        multiSelectedIDs.removeAll()
+                    }
+                } label: {
+                    Image(systemName: isMultiSelectMode ? "checklist.checked" : "checklist")
+                        .frame(width: 28, height: 28)
+                }
+                .buttonStyle(.glass)
+                .tint(isMultiSelectMode ? .accentColor : nil)
+                .help("多选合并粘贴模式")
 
-            Button {
-                service.clearUnpinned()
-            } label: {
-                Image(systemName: "trash")
-                    .frame(width: 28, height: 28)
+                if isMultiSelectMode && !multiSelectedIDs.isEmpty {
+                    Button("合并粘贴(\(multiSelectedIDs.count))") {
+                        let chosen = multiSelectedIDs.compactMap { id in
+                            service.items.first(where: { $0.id == id })
+                        }
+                        isMultiSelectMode = false
+                        multiSelectedIDs.removeAll()
+                        service.pasteMergedText(entries: chosen)
+                    }
+                    .buttonStyle(.glassProminent)
+                    .controlSize(.small)
+                }
+
+                Button {
+                    service.clearUnpinned()
+                } label: {
+                    Image(systemName: "trash")
+                        .frame(width: 28, height: 28)
+                }
+                .buttonStyle(.glass)
+                .help("清空所有未收藏记录")
             }
-            .buttonStyle(.glass)
-            .help("清空所有未收藏记录")
 
             Button {
                 onOpenSettings?()
@@ -268,10 +324,13 @@ public struct ClipboardQuickPanelView: View {
                         let isSelected = (selectedFilter == tab)
                         Button {
                             selectedFilter = tab
+                            if tab == .snippets, selectedSnippetID == nil, let first = service.snippets.first {
+                                selectSnippetForEdit(first)
+                            }
                         } label: {
                             Text(tab.rawValue)
                                 .font(.system(size: 12.5, weight: isSelected ? .semibold : .medium))
-                                .padding(.horizontal, 12)
+                                .padding(.horizontal, 11)
                                 .padding(.vertical, 5)
                         }
                         .buttonStyle(.plain)
@@ -286,29 +345,31 @@ public struct ClipboardQuickPanelView: View {
 
             Spacer()
 
-            Menu {
-                Button("全部来源") {
-                    selectedSourceApp = nil
-                }
-                Divider()
-                ForEach(service.distinctSourceApps, id: \.self) { appName in
-                    Button(appName) {
-                        selectedSourceApp = appName
+            if selectedFilter != .snippets {
+                Menu {
+                    Button("全部来源") {
+                        selectedSourceApp = nil
                     }
+                    Divider()
+                    ForEach(service.distinctSourceApps, id: \.self) { appName in
+                        Button(appName) {
+                            selectedSourceApp = appName
+                        }
+                    }
+                } label: {
+                    HStack(spacing: 5) {
+                        Image(systemName: "square.3.layers.3d")
+                        Text(selectedSourceApp ?? "全部来源")
+                            .lineLimit(1)
+                        Image(systemName: "chevron.down")
+                            .font(.system(size: 10, weight: .semibold))
+                    }
+                    .font(.system(size: 12))
+                    .foregroundStyle(.secondary)
                 }
-            } label: {
-                HStack(spacing: 5) {
-                    Image(systemName: "square.3.layers.3d")
-                    Text(selectedSourceApp ?? "全部来源")
-                        .lineLimit(1)
-                    Image(systemName: "chevron.down")
-                        .font(.system(size: 10, weight: .semibold))
-                }
-                .font(.system(size: 12))
-                .foregroundStyle(.secondary)
+                .menuStyle(.borderlessButton)
+                .fixedSize()
             }
-            .menuStyle(.borderlessButton)
-            .fixedSize()
 
             HStack(spacing: 4) {
                 Image(systemName: "arrow.turn.down.right")
@@ -322,15 +383,197 @@ public struct ClipboardQuickPanelView: View {
         }
     }
 
+    // MARK: - Snippets Split Workspace (`{{date}}`, `{{time}}`, `{{datetime}}`, `{{clipboard}}`, `{{uuid}}`)
+
+    private var snippetsSplitWorkspace: some View {
+        HStack(spacing: 12) {
+            // Left Snippets List
+            Group {
+                if filteredSnippets.isEmpty {
+                    ContentUnavailableView(
+                        "暂无快捷短语模板",
+                        systemImage: "text.quote",
+                        description: Text("点击右上角「新建短语」创建支持动态变量的常用模板")
+                    )
+                } else {
+                    ScrollView {
+                        LazyVStack(spacing: 5) {
+                            ForEach(filteredSnippets) { snip in
+                                let isSel = !isCreatingNewSnippet && (selectedSnippet?.id == snip.id)
+                                HStack(spacing: 10) {
+                                    Image(systemName: "bolt.horizontal.circle.fill")
+                                        .font(.title3)
+                                        .foregroundStyle(.cyan)
+                                    VStack(alignment: .leading, spacing: 3) {
+                                        HStack(spacing: 6) {
+                                            Text(snip.title)
+                                                .font(.system(size: 13.5, weight: .semibold))
+                                                .lineLimit(1)
+                                            if !snip.keyword.isEmpty {
+                                                Text(snip.keyword)
+                                                    .font(.system(size: 10.5, design: .monospaced))
+                                                    .padding(.horizontal, 6)
+                                                    .padding(.vertical, 1.5)
+                                                    .background(RoundedRectangle(cornerRadius: 4).fill(.primary.opacity(0.1)))
+                                                    .foregroundStyle(.cyan)
+                                            }
+                                        }
+                                        Text(snip.content.replacingOccurrences(of: "\n", with: " "))
+                                            .font(.caption)
+                                            .foregroundStyle(.secondary)
+                                            .lineLimit(1)
+                                    }
+                                    Spacer()
+                                }
+                                .padding(.horizontal, 10)
+                                .padding(.vertical, 8)
+                                .background(
+                                    RoundedRectangle(cornerRadius: 11, style: .continuous)
+                                        .fill(isSel ? Color.accentColor.opacity(0.16) : Color.clear)
+                                        .overlay(
+                                            RoundedRectangle(cornerRadius: 11, style: .continuous)
+                                                .strokeBorder(isSel ? Color.accentColor : Color.clear, lineWidth: 1.4)
+                                        )
+                                )
+                                .contentShape(Rectangle())
+                                .onTapGesture(count: 2) {
+                                    onClose?()
+                                    service.expandAndPasteSnippet(snip)
+                                }
+                                .onTapGesture(count: 1) {
+                                    selectSnippetForEdit(snip)
+                                }
+                            }
+                        }
+                        .padding(6)
+                    }
+                }
+            }
+            .frame(minWidth: 320, idealWidth: 350, maxWidth: 390)
+            .background(
+                RoundedRectangle(cornerRadius: 16, style: .continuous)
+                    .fill(.primary.opacity(0.05))
+                    .overlay(RoundedRectangle(cornerRadius: 16).strokeBorder(.primary.opacity(0.08), lineWidth: 1))
+            )
+
+            // Right Snippet Editor & Dynamic Variable Live Preview
+            VStack(alignment: .leading, spacing: 10) {
+                HStack {
+                    Text(isCreatingNewSnippet ? "新建快捷短语模板" : "编辑快捷短语模板")
+                        .font(.subheadline.bold())
+                    Spacer()
+                    Text("可用变量: {{date}} {{time}} {{datetime}} {{clipboard}} {{uuid}}")
+                        .font(.system(size: 10.5, design: .monospaced))
+                        .foregroundStyle(.secondary)
+                }
+
+                HStack(spacing: 10) {
+                    TextField("短语标题（如：日报抬头）", text: $draftSnippetTitle)
+                        .textFieldStyle(.roundedBorder)
+                    TextField("触发助记词（如 ;daily）", text: $draftSnippetKeyword)
+                        .textFieldStyle(.roundedBorder)
+                        .frame(width: 150)
+                }
+
+                TextEditor(text: $draftSnippetContent)
+                    .font(.system(size: 13, design: .monospaced))
+                    .scrollContentBackground(.hidden)
+                    .padding(8)
+                    .background(RoundedRectangle(cornerRadius: 10).fill(Color(nsColor: .textBackgroundColor)))
+                    .frame(maxHeight: .infinity)
+
+                let liveExpanded = SnippetVariableExpander.expand(
+                    draftSnippetContent,
+                    clipboardText: NSPasteboard.general.string(forType: .string)
+                )
+                VStack(alignment: .leading, spacing: 3) {
+                    Text("实时变量展开预览：")
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(.secondary)
+                    Text(liveExpanded.isEmpty ? "（输入模板内容查看展开结果）" : liveExpanded)
+                        .font(.system(size: 11.5, design: .monospaced))
+                        .foregroundStyle(.cyan)
+                        .lineLimit(2)
+                }
+
+                HStack(spacing: 8) {
+                    Button {
+                        let cleanTitle = draftSnippetTitle.trimmingCharacters(in: .whitespacesAndNewlines)
+                        guard !cleanTitle.isEmpty, !draftSnippetContent.isEmpty else { return }
+                        let id = isCreatingNewSnippet ? UUID().uuidString : (selectedSnippet?.id ?? UUID().uuidString)
+                        service.saveSnippet(
+                            id: id,
+                            title: cleanTitle,
+                            keyword: draftSnippetKeyword.trimmingCharacters(in: .whitespacesAndNewlines),
+                            content: draftSnippetContent
+                        )
+                        isCreatingNewSnippet = false
+                        selectedSnippetID = id
+                    } label: {
+                        Label("保存短语", systemImage: "checkmark.circle.fill")
+                    }
+                    .buttonStyle(.glass)
+
+                    if let current = selectedSnippet, !isCreatingNewSnippet {
+                        Button {
+                            onClose?()
+                            service.expandAndPasteSnippet(current)
+                        } label: {
+                            Label("展开变量并粘贴到 \(service.targetAppName)", systemImage: "bolt.fill")
+                        }
+                        .buttonStyle(.glassProminent)
+
+                        Spacer()
+
+                        Button {
+                            service.deleteSnippet(current.id)
+                            if let next = service.snippets.first {
+                                selectSnippetForEdit(next)
+                            } else {
+                                startCreatingSnippet()
+                            }
+                        } label: {
+                            Image(systemName: "trash")
+                        }
+                        .buttonStyle(.glass)
+                    } else {
+                        Spacer()
+                    }
+                }
+            }
+            .padding(16)
+            .background(
+                RoundedRectangle(cornerRadius: 16, style: .continuous)
+                    .fill(.primary.opacity(0.05))
+                    .overlay(RoundedRectangle(cornerRadius: 16).strokeBorder(.primary.opacity(0.08), lineWidth: 1))
+            )
+        }
+    }
+
+    private func selectSnippetForEdit(_ snip: ClipboardSnippet) {
+        isCreatingNewSnippet = false
+        selectedSnippetID = snip.id
+        draftSnippetTitle = snip.title
+        draftSnippetKeyword = snip.keyword
+        draftSnippetContent = snip.content
+    }
+
+    private func startCreatingSnippet() {
+        isCreatingNewSnippet = true
+        draftSnippetTitle = "新快捷短语"
+        draftSnippetKeyword = ";snip"
+        draftSnippetContent = "时间：{{datetime}}\n内容：{{clipboard}}"
+    }
+
     // MARK: - Left Scrollable List Pane
 
     private var leftListPane: some View {
         Group {
             if filteredItems.isEmpty {
                 ContentUnavailableView(
-                    "暂无剪贴板记录",
+                    "暂无匹配的剪贴板记录",
                     systemImage: "clipboard",
-                    description: Text("已自动忽略密码与隐私剪贴板条目")
+                    description: Text("支持检索图片内 OCR 文字 · 已自动忽略密码管理器条目")
                 )
             } else {
                 ScrollViewReader { proxy in
@@ -407,6 +650,15 @@ public struct ClipboardQuickPanelView: View {
                             .foregroundStyle(.secondary)
                     }
 
+                    if entry.kind == .image, let ocr = entry.ocrText, !ocr.isEmpty {
+                        Text("已OCR")
+                            .font(.system(size: 9.5, weight: .semibold))
+                            .padding(.horizontal, 5)
+                            .padding(.vertical, 1)
+                            .background(RoundedRectangle(cornerRadius: 4).fill(Color.cyan.opacity(0.15)))
+                            .foregroundStyle(.cyan)
+                    }
+
                     if entry.isPinned {
                         Image(systemName: "star.fill")
                             .font(.system(size: 9.5))
@@ -468,7 +720,7 @@ public struct ClipboardQuickPanelView: View {
         ZStack(alignment: .bottomTrailing) {
             switch entry.kind {
             case .image:
-                if let path = entry.mediaPath, let img = NSImage(contentsOfFile: path) {
+                if let img = service.loadDecryptedImage(for: entry) {
                     Image(nsImage: img)
                         .resizable()
                         .aspectRatio(contentMode: .fill)
@@ -526,7 +778,7 @@ public struct ClipboardQuickPanelView: View {
     private var rightDetailPane: some View {
         Group {
             if let entry = selectedEntry {
-                VStack(alignment: .leading, spacing: 14) {
+                VStack(alignment: .leading, spacing: 12) {
                     detailHeader(for: entry)
 
                     detailContextBar(for: entry)
@@ -646,7 +898,7 @@ public struct ClipboardQuickPanelView: View {
                 }
             }
         case .image:
-            if let path = entry.mediaPath, let img = NSImage(contentsOfFile: path) {
+            if let img = service.loadDecryptedImage(for: entry) {
                 HStack(spacing: 8) {
                     Button {
                         PinnedImageManager.shared.pin(image: img)
@@ -655,23 +907,29 @@ public struct ClipboardQuickPanelView: View {
                         Label("置顶贴图", systemImage: "pin")
                     }
                     Button {
-                        ImageViewerCoordinator.shared.openImage(at: URL(fileURLWithPath: path))
-                        onClose?()
+                        if let tempURL = service.exportTempPreviewImageURL(for: entry) {
+                            ImageViewerCoordinator.shared.openImage(at: tempURL)
+                            onClose?()
+                        }
                     } label: {
                         Label("看图器打开", systemImage: "photo")
                     }
                     Button {
-                        if let cg = img.cgImage(forProposedRect: nil, context: nil, hints: nil) {
+                        if let ocr = entry.ocrText, !ocr.isEmpty {
+                            NSPasteboard.general.clearContents()
+                            NSPasteboard.general.setString(ocr, forType: .string)
+                        } else if let cg = img.cgImage(forProposedRect: nil, context: nil, hints: nil) {
                             Task { @MainActor in
                                 if let res = try? await VisionOCRService.recognizeTextAndCodes(from: cg),
                                    !res.fullText.isEmpty {
+                                    service.updateEntryOCRText(entryID: entry.id, ocrText: res.fullText)
                                     NSPasteboard.general.clearContents()
                                     NSPasteboard.general.setString(res.fullText, forType: .string)
                                 }
                             }
                         }
                     } label: {
-                        Label("离线 OCR", systemImage: "text.viewfinder")
+                        Label("复制图片内文字", systemImage: "text.viewfinder")
                     }
                     Spacer()
                 }
@@ -761,12 +1019,30 @@ public struct ClipboardQuickPanelView: View {
     private func detailBody(for entry: ClipboardEntry) -> some View {
         switch entry.kind {
         case .image:
-            if let path = entry.mediaPath, let img = NSImage(contentsOfFile: path) {
-                Image(nsImage: img)
-                    .resizable()
-                    .aspectRatio(contentMode: .fit)
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
-                    .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+            VStack(alignment: .leading, spacing: 8) {
+                if let img = service.loadDecryptedImage(for: entry) {
+                    Image(nsImage: img)
+                        .resizable()
+                        .aspectRatio(contentMode: .fit)
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                        .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                }
+                if let ocr = entry.ocrText, !ocr.isEmpty {
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text("已自动索引图片内文字 (可直接搜索或选中复制)：")
+                            .font(.caption2.weight(.semibold))
+                            .foregroundStyle(.cyan)
+                        ScrollView {
+                            Text(ocr)
+                                .font(.system(size: 11.5))
+                                .textSelection(.enabled)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                        }
+                        .frame(maxHeight: 68)
+                    }
+                    .padding(8)
+                    .background(RoundedRectangle(cornerRadius: 8).fill(Color(nsColor: .controlBackgroundColor)))
+                }
             }
         case .color:
             let hex = entry.textContent?.trimmingCharacters(in: .whitespacesAndNewlines) ?? "#888888"
@@ -790,6 +1066,8 @@ public struct ClipboardQuickPanelView: View {
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .padding(.vertical, 4)
             }
+            .padding(10)
+            .background(RoundedRectangle(cornerRadius: 10).fill(Color(nsColor: .controlBackgroundColor)))
         }
     }
 
@@ -808,7 +1086,7 @@ public struct ClipboardQuickPanelView: View {
             }
             .buttonStyle(.glassProminent)
 
-            Button("纯文本粘贴") {
+            Button(entry.kind == .image && (entry.ocrText?.isEmpty == false) ? "粘贴图片文字" : "纯文本粘贴") {
                 triggerPaste(entry: entry, plainOnly: true)
             }
             .buttonStyle(.glass)
@@ -846,8 +1124,8 @@ public struct ClipboardQuickPanelView: View {
     private var bottomKeyboardLegendBar: some View {
         HStack(spacing: 14) {
             keyHint("↑↓", "选择")
-            keyHint("↩", "原格式粘贴")
-            keyHint("⌥↩", "纯文本粘贴")
+            keyHint("↩", selectedFilter == .snippets ? "展开短语粘贴" : "原格式粘贴")
+            keyHint("⌥↩", "纯文本/OCR粘贴")
             keyHint("⌘1-9", "快贴")
             keyHint("⌘P", "收藏")
             keyHint("⌘⌫", "删除")
@@ -886,7 +1164,12 @@ public struct ClipboardQuickPanelView: View {
 
             ForEach(1...9, id: \.self) { num in
                 Button("") {
-                    if filteredItems.indices.contains(num - 1) {
+                    if selectedFilter == .snippets {
+                        if filteredSnippets.indices.contains(num - 1) {
+                            onClose?()
+                            service.expandAndPasteSnippet(filteredSnippets[num - 1])
+                        }
+                    } else if filteredItems.indices.contains(num - 1) {
                         triggerPaste(entry: filteredItems[num - 1], plainOnly: false)
                     }
                 }
@@ -906,6 +1189,16 @@ public struct ClipboardQuickPanelView: View {
             selectedID = filteredItems[next].id
         } else {
             selectedID = filteredItems.first?.id
+        }
+    }
+
+    private func moveSnippetSelection(delta: Int) {
+        guard !filteredSnippets.isEmpty else { return }
+        if let cur = selectedSnippetID, let idx = filteredSnippets.firstIndex(where: { $0.id == cur }) {
+            let next = min(max(idx + delta, 0), filteredSnippets.count - 1)
+            selectSnippetForEdit(filteredSnippets[next])
+        } else if let first = filteredSnippets.first {
+            selectSnippetForEdit(first)
         }
     }
 
@@ -930,7 +1223,8 @@ public struct ClipboardQuickPanelView: View {
             if let path = entry.mediaPath,
                let attrs = try? FileManager.default.attributesOfItem(atPath: path),
                let size = attrs[.size] as? Int64 {
-                return "\(entry.previewTitle) · \(ByteCountFormatter.string(fromByteCount: size, countStyle: .file))"
+                let encTag = PrismSettings.shared.clipboardLocalEncryptionEnabled ? " · AES-256 加密存储" : ""
+                return "\(entry.previewTitle) · \(ByteCountFormatter.string(fromByteCount: size, countStyle: .file))\(encTag)"
             }
             return entry.previewTitle
         case .file:

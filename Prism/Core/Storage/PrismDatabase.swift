@@ -67,7 +67,17 @@ public final class PrismDatabase: @unchecked Sendable {
             UNIQUE(day_key, bundle_id, hour_bucket)
         );
         CREATE INDEX IF NOT EXISTS idx_screentime_day ON screen_time_sessions(day_key);
+
+        CREATE TABLE IF NOT EXISTS clipboard_snippets (
+            id TEXT PRIMARY KEY,
+            title TEXT NOT NULL,
+            keyword TEXT NOT NULL,
+            content TEXT NOT NULL,
+            updated_at REAL NOT NULL
+        );
         """)
+        execute("ALTER TABLE clipboard_items ADD COLUMN rtf_path TEXT;")
+        execute("ALTER TABLE clipboard_items ADD COLUMN ocr_text TEXT;")
     }
 
     public func execute(_ sql: String) {

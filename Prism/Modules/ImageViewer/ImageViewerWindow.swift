@@ -4,8 +4,25 @@ import SwiftUI
 import UniformTypeIdentifiers
 import VisionKit
 
-/// Native macOS 26+ HDR & Live Text Image Viewer with `ImageIO` metadata inspection,
-/// neighbor preloading, auto-hiding Liquid Glass Filmstrip & toolbar, and batch format conversion.
+/// Bounded `NSCache` shared across ImageViewer sessions so browsing 500+ RAW/HEIC directories
+/// keeps memory strictly bounded while delivering instant neighbor transitions.
+@MainActor
+private final class ImageViewerMemoryCache {
+    static let shared = ImageViewerMemoryCache()
+    let thumbnails = NSCache<NSURL, NSImage>()
+    let fullImages = NSCache<NSURL, NSImage>()
+
+    private init() {
+        thumbnails.countLimit = 180
+        fullImages.countLimit = 10
+    }
+}
+
+/// Native macOS 26+ HDR & Live Text Image Viewer with:
+/// - Hardware AppKit `NSScrollView` trackpad pinch-to-zoom (`0.2x–10x`) & smooth two-finger pan
+/// - Bottom-right **Navigator Minimap** when zoomed past `1.35x`
+/// - Dual-Image **A/B Split Slider Comparison Mode** (Before / After pixel comparison)
+/// - Inline **Crop & Resize** + **1-Click Strip Privacy EXIF** + **Batch Format Converter (`PNG/JPEG/HEIC/WebP`)**
 @MainActor
 public final class ImageViewerCoordinator {
     public static let shared = ImageViewerCoordinator()
@@ -19,11 +36,11 @@ public final class ImageViewerCoordinator {
         let view = ImageViewerWorkspaceView(initialURL: url)
         let controller = NSHostingController(rootView: view)
         let window = NSWindow(contentViewController: controller)
-        window.title = url?.lastPathComponent ?? "Prism 极速看图"
+        window.title = url?.lastPathComponent ?? "Prism 极速 HDR 看图"
         window.styleMask = [.titled, .closable, .resizable, .miniaturizable, .fullSizeContentView]
         window.titlebarAppearsTransparent = true
         window.titleVisibility = .hidden
-        window.setContentSize(NSSize(width: 1020, height: 700))
+        window.setContentSize(NSSize(width: 1060, height: 720))
         window.center()
         openWindows.append(window)
         DockPolicyCoordinator.shared.registerRegularWindow(window)
@@ -41,14 +58,22 @@ public struct ImageViewerWorkspaceView: View {
     @State private var siblingURLs: [URL] = []
     @State private var currentIndex: Int = 0
     @State private var loadedImage: NSImage?
+    @State private var compareImageB: NSImage?
+    @State private var compareImageBName: String = ""
+    @State private var isABCompareActive: Bool = false
+    @State private var abSplitFraction: CGFloat = 0.5
+
     @State private var zoomScale: CGFloat = 1.0
+    @State private var viewportNormRect: CGRect = CGRect(x: 0, y: 0, width: 1, height: 1)
     @State private var rotationDegrees: Double = 0
     @State private var mirrored: Bool = false
     @State private var showCheckerboard: Bool = false
     @State private var showInspector: Bool = false
     @State private var showChrome: Bool = true
+    @State private var showCropResizeSheet: Bool = false
+    @State private var showBatchConverterSheet: Bool = false
     @State private var metadata: [ImageMetadataItem] = []
-    @State private var thumbnailCache: [URL: NSImage] = [:]
+    @State private var thumbnailGeneration: Int = 0
     @State private var statusBanner: String?
 
     private static let supportedExtensions: Set<String> = [
@@ -65,24 +90,44 @@ public struct ImageViewerWorkspaceView: View {
             backgroundSurface
 
             if let loadedImage {
-                GeometryReader { geo in
-                    ScrollView([.horizontal, .vertical], showsIndicators: false) {
-                        HDRLiveTextImageContainer(image: loadedImage)
-                            .frame(
-                                width: max(geo.size.width * zoomScale, 120),
-                                height: max(geo.size.height * zoomScale, 120)
-                            )
-                            .rotationEffect(.degrees(rotationDegrees))
-                            .scaleEffect(x: mirrored ? -1 : 1, y: 1)
-                    }
-                }
-                .onTapGesture(count: 2) {
-                    withAnimation(.spring(duration: 0.25)) {
-                        zoomScale = (zoomScale == 1.0) ? 2.0 : 1.0
+                if isABCompareActive, let compareB = compareImageB {
+                    ABSplitComparisonCanvas(
+                        imageA: loadedImage,
+                        labelA: currentURL?.lastPathComponent ?? "原图 A",
+                        imageB: compareB,
+                        labelB: compareImageBName,
+                        splitFraction: $abSplitFraction
+                    )
+                    .padding(.vertical, 54)
+                    .padding(.horizontal, 24)
+                } else {
+                    HardwareZoomHDRImageContainer(
+                        image: loadedImage,
+                        requestedMagnification: $zoomScale,
+                        visibleNormalizedRect: $viewportNormRect
+                    )
+                    .rotationEffect(.degrees(rotationDegrees))
+                    .scaleEffect(x: mirrored ? -1 : 1, y: 1)
+                    .onTapGesture(count: 2) {
+                        zoomScale = (abs(zoomScale - 1.0) < 0.08) ? 2.0 : 1.0
                     }
                 }
             } else {
                 emptyPickerPrompt
+            }
+
+            // Bottom-Right Navigator Minimap when zoomed > 1.35x
+            if let loadedImage, !isABCompareActive, zoomScale > 1.35 {
+                VStack {
+                    Spacer()
+                    HStack {
+                        Spacer()
+                        navigatorMinimap(for: loadedImage)
+                            .padding(.trailing, showInspector ? 274 : 18)
+                            .padding(.bottom, siblingURLs.count > 1 && showChrome ? 90 : 18)
+                    }
+                }
+                .allowsHitTesting(false)
             }
 
             if showChrome {
@@ -93,7 +138,7 @@ public struct ImageViewerWorkspaceView: View {
 
                     Spacer()
 
-                    if siblingURLs.count > 1 {
+                    if siblingURLs.count > 1 && !isABCompareActive {
                         bottomGlassFilmstrip
                             .padding(.bottom, 14)
                             .padding(.horizontal, 18)
@@ -125,9 +170,29 @@ public struct ImageViewerWorkspaceView: View {
             return .handled
         }
         .dropDestination(for: URL.self) { urls, _ in
+            if urls.count >= 2, let first = urls.first {
+                openSelectedURL(first)
+                if let second = NSImage(contentsOf: urls[1]) {
+                    compareImageB = second
+                    compareImageBName = urls[1].lastPathComponent
+                    isABCompareActive = true
+                }
+                return true
+            }
             guard let first = urls.first else { return false }
             openSelectedURL(first)
             return true
+        }
+        .sheet(isPresented: $showCropResizeSheet) {
+            if let loadedImage {
+                ImageCropResizeSheet(sourceURL: currentURL, sourceImage: loadedImage) { savedURL in
+                    statusBanner = "已保存 \(savedURL.lastPathComponent)"
+                    openSelectedURL(savedURL)
+                }
+            }
+        }
+        .sheet(isPresented: $showBatchConverterSheet) {
+            ImageBatchConverterSheet(initialURLs: siblingURLs.isEmpty ? (currentURL.map { [$0] } ?? []) : siblingURLs)
         }
         .onAppear {
             if let url = currentURL {
@@ -138,6 +203,7 @@ public struct ImageViewerWorkspaceView: View {
 
     @ViewBuilder
     private var backgroundSurface: some View {
+        // Content canvas stays clean & non-translucent (Zero-Bleed rule)
         if showCheckerboard {
             Canvas { ctx, size in
                 let cell: CGFloat = 16
@@ -148,6 +214,7 @@ public struct ImageViewerWorkspaceView: View {
                     }
                 }
             }
+            .background(Color(nsColor: .windowBackgroundColor))
             .ignoresSafeArea()
         } else {
             Color(nsColor: .windowBackgroundColor)
@@ -155,20 +222,54 @@ public struct ImageViewerWorkspaceView: View {
         }
     }
 
+    private func navigatorMinimap(for image: NSImage) -> some View {
+        let aspect = max(image.size.width, 1) / max(image.size.height, 1)
+        let boxW: CGFloat = aspect >= 1 ? 140 : round(105 * aspect)
+        let boxH: CGFloat = aspect >= 1 ? round(140 / aspect) : 105
+
+        return ZStack(alignment: .topLeading) {
+            Image(nsImage: image)
+                .resizable()
+                .frame(width: boxW, height: boxH)
+                .clipShape(RoundedRectangle(cornerRadius: 6))
+
+            let vx = min(max(viewportNormRect.minX, 0), 1) * boxW
+            let vy = min(max(viewportNormRect.minY, 0), 1) * boxH
+            let vw = min(max(viewportNormRect.width, 0.05), 1 - min(max(viewportNormRect.minX, 0), 0.95)) * boxW
+            let vh = min(max(viewportNormRect.height, 0.05), 1 - min(max(viewportNormRect.minY, 0), 0.95)) * boxH
+
+            Rectangle()
+                .strokeBorder(Color.cyan, lineWidth: 1.6)
+                .background(Color.cyan.opacity(0.16))
+                .frame(width: vw, height: vh)
+                .offset(x: vx, y: vy)
+        }
+        .padding(5)
+        .background(RoundedRectangle(cornerRadius: 9).fill(Color.black.opacity(0.72)))
+        .overlay(RoundedRectangle(cornerRadius: 9).strokeBorder(.white.opacity(0.24), lineWidth: 1))
+    }
+
     private var emptyPickerPrompt: some View {
         VStack(spacing: 16) {
             Image(systemName: "photo.on.rectangle.angled")
                 .font(.system(size: 56))
                 .foregroundStyle(.cyan)
-            Text("拖入图片文件，极速开启 EDR / HDR 看图与实况文本抠图")
+            Text("拖入图片开启 EDR / HDR 硬件缩放看图（拖入 2 张图片直接进入 A/B 滑动对比）")
                 .font(.title3.weight(.semibold))
-            Text("支持 HEIC / AVIF / WebP / PNG / JPEG / GIF / SVG / RAW · 左右方向键零延迟翻页")
+            Text("支持触控板无级捏合缩放 + 导航小地图 · 裁剪改尺寸 · 抹除 GPS 隐私 EXIF · 批量转换 WebP/HEIC/PNG/JPEG")
                 .font(.caption)
                 .foregroundStyle(.secondary)
-            Button("打开图片...") {
-                pickImageFromDisk()
+            HStack(spacing: 12) {
+                Button("打开图片...") {
+                    pickImageFromDisk()
+                }
+                .buttonStyle(.glassProminent)
+
+                Button("批量格式转换与瘦身...") {
+                    showBatchConverterSheet = true
+                }
+                .buttonStyle(.glass)
             }
-            .buttonStyle(.glassProminent)
         }
         .padding(34)
         .prismGlassCard(cornerRadius: 24)
@@ -188,7 +289,7 @@ public struct ImageViewerWorkspaceView: View {
                     Text(currentURL.lastPathComponent)
                         .font(.subheadline.weight(.semibold))
                         .lineLimit(1)
-                        .frame(maxWidth: 220)
+                        .frame(maxWidth: 185)
 
                     if !siblingURLs.isEmpty {
                         Text("\(currentIndex + 1)/\(siblingURLs.count)")
@@ -205,14 +306,14 @@ public struct ImageViewerWorkspaceView: View {
                     Image(systemName: "minus.magnifyingglass")
                 }
 
-                Button("\(Int(zoomScale * 100))%") {
+                Button("\(Int(round(zoomScale * 100)))%") {
                     zoomScale = 1.0
                     NSHapticFeedbackManager.defaultPerformer.perform(.alignment, performanceTime: .default)
                 }
                 .font(.caption.monospacedDigit())
 
                 Button {
-                    zoomScale = min(zoomScale + 0.25, 6.0)
+                    zoomScale = min(zoomScale + 0.25, 8.0)
                 } label: {
                     Image(systemName: "plus.magnifyingglass")
                 }
@@ -240,16 +341,42 @@ public struct ImageViewerWorkspaceView: View {
 
                 if let loadedImage {
                     Button {
+                        showCropResizeSheet = true
+                    } label: {
+                        Image(systemName: "crop")
+                    }
+                    .help("裁剪、改尺寸与抹除隐私 EXIF")
+
+                    Button {
+                        toggleABComparison()
+                    } label: {
+                        Image(systemName: "slider.horizontal.below.square.and.square.filled")
+                    }
+                    .tint(isABCompareActive ? .cyan : nil)
+                    .help("双图 A/B 滑动对比模式")
+
+                    Button {
                         PinnedImageManager.shared.pin(image: loadedImage)
                     } label: {
                         Image(systemName: "pin")
                     }
                     .help("置顶贴图")
 
-                    Menu("转存格式") {
-                        Button("导出为 PNG") { convertCurrentImage(to: .png, ext: "png") }
-                        Button("导出为 JPEG") { convertCurrentImage(to: .jpeg, ext: "jpg") }
-                        Button("导出为 HEIC") { convertCurrentImage(to: .heic, ext: "heic") }
+                    Menu("工具/批量") {
+                        Button("裁剪与修改尺寸...") { showCropResizeSheet = true }
+                        Button("一键抹除 GPS/相机隐私 EXIF 另存...") { exportStrippedEXIFCopy() }
+                        Button("选择对比图进入双图 A/B 对比...") { pickSecondImageForABCompare() }
+                        Divider()
+                        Button("批量图片格式转换与瘦身...") { showBatchConverterSheet = true }
+                        Divider()
+                        Button("转存为 PNG") { convertCurrentImage(to: .png) }
+                        Button("转存为 JPEG") { convertCurrentImage(to: .jpeg) }
+                        Button("转存为 HEIC") { convertCurrentImage(to: .heic) }
+                        Button("转存为 WebP") { convertCurrentImage(to: .webp) }
+                    }
+                } else {
+                    Button("批量转换") {
+                        showBatchConverterSheet = true
                     }
                 }
 
@@ -264,7 +391,8 @@ public struct ImageViewerWorkspaceView: View {
                 if let statusBanner {
                     Text(statusBanner)
                         .font(.caption2)
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(.cyan)
+                        .lineLimit(1)
                 }
             }
             .buttonStyle(.borderless)
@@ -276,15 +404,17 @@ public struct ImageViewerWorkspaceView: View {
     }
 
     private var bottomGlassFilmstrip: some View {
-        ScrollViewReader { proxy in
+        let _ = thumbnailGeneration
+        return ScrollViewReader { proxy in
             ScrollView(.horizontal, showsIndicators: false) {
                 HStack(spacing: 8) {
                     ForEach(Array(siblingURLs.enumerated()), id: \.element) { idx, url in
+                        let cachedThumb = ImageViewerMemoryCache.shared.thumbnails.object(forKey: url as NSURL)
                         Button {
                             selectSibling(at: idx)
                         } label: {
                             Group {
-                                if let thumb = thumbnailCache[url] {
+                                if let thumb = cachedThumb {
                                     Image(nsImage: thumb)
                                         .resizable()
                                         .aspectRatio(contentMode: .fill)
@@ -322,8 +452,16 @@ public struct ImageViewerWorkspaceView: View {
 
     private var metadataInspectorPanel: some View {
         VStack(alignment: .leading, spacing: 10) {
-            Text("图像与 EXIF 检视器")
-                .font(.subheadline.bold())
+            HStack {
+                Text("图像与 EXIF 检视器")
+                    .font(.subheadline.bold())
+                Spacer()
+                Button("抹除 EXIF") {
+                    exportStrippedEXIFCopy()
+                }
+                .buttonStyle(.glass)
+                .controlSize(.mini)
+            }
 
             Divider()
 
@@ -344,11 +482,46 @@ public struct ImageViewerWorkspaceView: View {
             }
         }
         .padding(14)
-        .frame(width: 250)
+        .frame(width: 254)
         .prismGlassCard(cornerRadius: 18)
     }
 
-    // MARK: - Loading, Neighbor Prefetch & Conversion
+    // MARK: - A/B Comparison Helpers
+
+    private func toggleABComparison() {
+        if isABCompareActive {
+            isABCompareActive = false
+            return
+        }
+        if compareImageB != nil {
+            isABCompareActive = true
+            return
+        }
+        if siblingURLs.count >= 2 {
+            let nextIdx = (currentIndex + 1) % siblingURLs.count
+            let nextURL = siblingURLs[nextIdx]
+            if let imgB = NSImage(contentsOf: nextURL) {
+                compareImageB = imgB
+                compareImageBName = nextURL.lastPathComponent
+                isABCompareActive = true
+                return
+            }
+        }
+        pickSecondImageForABCompare()
+    }
+
+    private func pickSecondImageForABCompare() {
+        let panel = NSOpenPanel()
+        panel.allowedContentTypes = [.image]
+        panel.prompt = "选择对比图 B"
+        if panel.runModal() == .OK, let url = panel.url, let imgB = NSImage(contentsOf: url) {
+            compareImageB = imgB
+            compareImageBName = url.lastPathComponent
+            isABCompareActive = true
+        }
+    }
+
+    // MARK: - Async Off-Main-Thread Image Decoding, Neighbor Prefetch & Conversion
 
     private func pickImageFromDisk() {
         let panel = NSOpenPanel()
@@ -361,6 +534,8 @@ public struct ImageViewerWorkspaceView: View {
 
     private func openSelectedURL(_ url: URL) {
         currentURL = url
+        isABCompareActive = false
+        zoomScale = 1.0
         let folder = url.deletingLastPathComponent()
         if let items = try? FileManager.default.contentsOfDirectory(
             at: folder,
@@ -376,7 +551,7 @@ public struct ImageViewerWorkspaceView: View {
             siblingURLs = [url]
             currentIndex = 0
         }
-        loadImageAndMetadata(from: url)
+        loadImageAndMetadataAsync(from: url)
     }
 
     private func stepImage(by offset: Int) {
@@ -392,14 +567,43 @@ public struct ImageViewerWorkspaceView: View {
         currentURL = url
         rotationDegrees = 0
         mirrored = false
-        loadImageAndMetadata(from: url)
+        zoomScale = 1.0
+        loadImageAndMetadataAsync(from: url)
     }
 
-    private func loadImageAndMetadata(from url: URL) {
-        loadedImage = NSImage(contentsOf: url)
-        metadata = Self.extractMetadata(from: url)
+    private func loadImageAndMetadataAsync(from url: URL) {
+        if let cached = ImageViewerMemoryCache.shared.fullImages.object(forKey: url as NSURL) {
+            loadedImage = cached
+        }
+        let ext = url.pathExtension.lowercased()
+        let needsMainActorAnimatedOrVector = (ext == "gif" || ext == "svg" || ext == "icns")
 
-        // Prefetch +/- 2 neighbors for zero-latency arrow-key navigation
+        Task { @MainActor in
+            let (decodedCG, extractedMeta) = await Task.detached(priority: .userInitiated) { () -> (CGImage?, [ImageMetadataItem]) in
+                let meta = Self.extractMetadata(from: url)
+                guard !needsMainActorAnimatedOrVector,
+                      let src = CGImageSourceCreateWithURL(url as CFURL, nil) else {
+                    return (nil, meta)
+                }
+                let opts = [kCGImageSourceShouldCacheImmediately: true] as CFDictionary
+                let cg = CGImageSourceCreateImageAtIndex(src, 0, opts)
+                return (cg, meta)
+            }.value
+
+            guard self.currentURL == url else { return }
+            let finalImage: NSImage?
+            if let cg = decodedCG {
+                finalImage = NSImage(cgImage: cg, size: NSSize(width: cg.width, height: cg.height))
+            } else {
+                finalImage = NSImage(contentsOf: url)
+            }
+            if let finalImage {
+                ImageViewerMemoryCache.shared.fullImages.setObject(finalImage, forKey: url as NSURL)
+                self.loadedImage = finalImage
+            }
+            self.metadata = extractedMeta
+        }
+
         for delta in [-2, -1, 1, 2] {
             let neighborIdx = currentIndex + delta
             if siblingURLs.indices.contains(neighborIdx) {
@@ -410,7 +614,7 @@ public struct ImageViewerWorkspaceView: View {
     }
 
     private func ensureThumbnail(for url: URL) async {
-        guard thumbnailCache[url] == nil else { return }
+        guard ImageViewerMemoryCache.shared.thumbnails.object(forKey: url as NSURL) == nil else { return }
         let cgThumb: CGImage? = await Task.detached(priority: .utility) {
             guard let src = CGImageSourceCreateWithURL(url as CFURL, nil) else { return nil }
             let opts: [CFString: Any] = [
@@ -422,11 +626,13 @@ public struct ImageViewerWorkspaceView: View {
         }.value
 
         if let cgThumb {
-            thumbnailCache[url] = NSImage(cgImage: cgThumb, size: NSSize(width: cgThumb.width, height: cgThumb.height))
+            let thumbImg = NSImage(cgImage: cgThumb, size: NSSize(width: cgThumb.width, height: cgThumb.height))
+            ImageViewerMemoryCache.shared.thumbnails.setObject(thumbImg, forKey: url as NSURL)
+            thumbnailGeneration += 1
         }
     }
 
-    private static func extractMetadata(from url: URL) -> [ImageMetadataItem] {
+    private static nonisolated func extractMetadata(from url: URL) -> [ImageMetadataItem] {
         var result: [ImageMetadataItem] = [
             ImageMetadataItem(label: "文件名", value: url.lastPathComponent)
         ]
@@ -459,85 +665,279 @@ public struct ImageViewerWorkspaceView: View {
                 result.append(ImageMetadataItem(label: "拍摄时间", value: date))
             }
         }
+        if let gps = props[kCGImagePropertyGPSDictionary] as? [CFString: Any], !gps.isEmpty {
+            result.append(ImageMetadataItem(label: "隐私提醒", value: "包含 GPS 坐标信息"))
+        }
         return result
     }
 
-    private func convertCurrentImage(to utType: UTType, ext: String) {
+    private func convertCurrentImage(to format: CaptureExportFormat) {
         guard let currentURL,
               let src = CGImageSourceCreateWithURL(currentURL as CFURL, nil),
               let cg = CGImageSourceCreateImageAtIndex(src, 0, nil) else { return }
 
         let save = NSSavePanel()
-        save.allowedContentTypes = [utType]
-        save.nameFieldStringValue = "\(currentURL.deletingPathExtension().lastPathComponent).\(ext)"
+        save.nameFieldStringValue = "\(currentURL.deletingPathExtension().lastPathComponent).\(format.fileExtension)"
         guard save.runModal() == .OK, let outURL = save.url else { return }
 
-        if let dest = CGImageDestinationCreateWithURL(outURL as CFURL, utType.identifier as CFString, 1, nil) {
-            CGImageDestinationAddImage(dest, cg, nil)
-            if CGImageDestinationFinalize(dest) {
-                statusBanner = "已导出 \(outURL.lastPathComponent)"
-            }
+        let origProps = CGImageSourceCopyPropertiesAtIndex(src, 0, nil) as? [CFString: Any]
+        if ImageProcessingService.exportImage(
+            cgImage: cg,
+            to: outURL,
+            format: format,
+            quality: 0.9,
+            stripPrivacyEXIF: false,
+            originalProperties: origProps
+        ) {
+            statusBanner = "已导出 \(outURL.lastPathComponent)"
+        }
+    }
+
+    private func exportStrippedEXIFCopy() {
+        guard let currentURL,
+              let src = CGImageSourceCreateWithURL(currentURL as CFURL, nil),
+              let cg = CGImageSourceCreateImageAtIndex(src, 0, nil) else { return }
+
+        let ext = currentURL.pathExtension.lowercased()
+        let fmt: CaptureExportFormat = (ext == "jpg" || ext == "jpeg") ? .jpeg : (ext == "heic" ? .heic : (ext == "webp" ? .webp : .png))
+        let save = NSSavePanel()
+        save.nameFieldStringValue = "\(currentURL.deletingPathExtension().lastPathComponent)-Clean.\(fmt.fileExtension)"
+        guard save.runModal() == .OK, let outURL = save.url else { return }
+
+        if ImageProcessingService.exportImage(
+            cgImage: cg,
+            to: outURL,
+            format: fmt,
+            quality: 0.92,
+            stripPrivacyEXIF: true
+        ) {
+            statusBanner = "已抹除隐私 EXIF 导出 \(outURL.lastPathComponent)"
         }
     }
 }
 
-// MARK: - AppKit HDR NSImageView + VisionKit Live Text & Subject Lifting Overlay
+// MARK: - Dual-Image A/B Draggable Split Comparison View
 
-private struct HDRLiveTextImageContainer: NSViewRepresentable {
+private struct ABSplitComparisonCanvas: View {
+    let imageA: NSImage
+    let labelA: String
+    let imageB: NSImage
+    let labelB: String
+    @Binding var splitFraction: CGFloat
+
+    var body: some View {
+        GeometryReader { geo in
+            let splitX = min(max(splitFraction, 0.04), 0.96) * geo.size.width
+
+            ZStack(alignment: .leading) {
+                // Right / Full Base: Image B
+                Image(nsImage: imageB)
+                    .resizable()
+                    .aspectRatio(contentMode: .fit)
+                    .frame(width: geo.size.width, height: geo.size.height)
+
+                // Left Clipped: Image A
+                Image(nsImage: imageA)
+                    .resizable()
+                    .aspectRatio(contentMode: .fit)
+                    .frame(width: geo.size.width, height: geo.size.height)
+                    .mask(
+                        HStack(spacing: 0) {
+                            Rectangle().frame(width: splitX)
+                            Spacer(minLength: 0)
+                        }
+                    )
+
+                // Vertical Draggable Divider Handle
+                ZStack {
+                    Rectangle()
+                        .fill(Color.cyan)
+                        .frame(width: 2.5, height: geo.size.height)
+
+                    Circle()
+                        .fill(Color(red: 0.11, green: 0.12, blue: 0.15))
+                        .frame(width: 32, height: 32)
+                        .overlay(Circle().stroke(Color.cyan, lineWidth: 2))
+                        .overlay(
+                            Image(systemName: "arrow.left.and.right")
+                                .font(.caption.bold())
+                                .foregroundStyle(.white)
+                        )
+                }
+                .position(x: splitX, y: geo.size.height / 2)
+
+                // Corner A / B Labels
+                VStack {
+                    HStack {
+                        Text("A · \(labelA)")
+                            .font(.caption.weight(.semibold))
+                            .padding(.horizontal, 9)
+                            .padding(.vertical, 4)
+                            .background(Capsule().fill(Color.black.opacity(0.68)))
+                            .foregroundStyle(.white)
+
+                        Spacer()
+
+                        Text("B · \(labelB)")
+                            .font(.caption.weight(.semibold))
+                            .padding(.horizontal, 9)
+                            .padding(.vertical, 4)
+                            .background(Capsule().fill(Color.black.opacity(0.68)))
+                            .foregroundStyle(.cyan)
+                    }
+                    .padding(12)
+                    Spacer()
+                }
+            }
+            .contentShape(Rectangle())
+            .gesture(
+                DragGesture(minimumDistance: 0)
+                    .onChanged { val in
+                        splitFraction = min(max(val.location.x / max(geo.size.width, 1), 0.04), 0.96)
+                    }
+            )
+            .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+        }
+    }
+}
+
+// MARK: - AppKit NSScrollView Hardware Pinch-to-Zoom + Two-Finger Pan + HDR Live Text Overlay
+
+private struct HardwareZoomHDRImageContainer: NSViewRepresentable {
     let image: NSImage
+    @Binding var requestedMagnification: CGFloat
+    @Binding var visibleNormalizedRect: CGRect
 
     func makeCoordinator() -> Coordinator {
-        Coordinator()
+        Coordinator(parent: self)
     }
 
-    func makeNSView(context: Context) -> NSView {
-        let container = NSView(frame: .zero)
+    func makeNSView(context: Context) -> NSScrollView {
+        let scrollView = NSScrollView(frame: .zero)
+        scrollView.allowsMagnification = true
+        scrollView.minMagnification = 0.25
+        scrollView.maxMagnification = 10.0
+        scrollView.drawsBackground = false
+        scrollView.hasVerticalScroller = false
+        scrollView.hasHorizontalScroller = false
+        scrollView.autohidesScrollers = true
 
-        let imageView = NSImageView(frame: .zero)
+        let docContainer = NSView(frame: NSRect(x: 0, y: 0, width: 800, height: 600))
+
+        let imageView = NSImageView(frame: docContainer.bounds)
         imageView.imageScaling = .scaleProportionallyUpOrDown
         imageView.animates = true
         imageView.preferredImageDynamicRange = .high
-        imageView.translatesAutoresizingMaskIntoConstraints = false
-        container.addSubview(imageView)
+        imageView.autoresizingMask = [.width, .height]
+        docContainer.addSubview(imageView)
 
-        let overlay = ImageAnalysisOverlayView(frame: .zero)
-        overlay.translatesAutoresizingMaskIntoConstraints = false
+        let overlay = ImageAnalysisOverlayView(frame: docContainer.bounds)
+        overlay.autoresizingMask = [.width, .height]
         overlay.trackingImageView = imageView
-        container.addSubview(overlay)
+        docContainer.addSubview(overlay)
 
-        NSLayoutConstraint.activate([
-            imageView.leadingAnchor.constraint(equalTo: container.leadingAnchor),
-            imageView.trailingAnchor.constraint(equalTo: container.trailingAnchor),
-            imageView.topAnchor.constraint(equalTo: container.topAnchor),
-            imageView.bottomAnchor.constraint(equalTo: container.bottomAnchor),
-            overlay.leadingAnchor.constraint(equalTo: container.leadingAnchor),
-            overlay.trailingAnchor.constraint(equalTo: container.trailingAnchor),
-            overlay.topAnchor.constraint(equalTo: container.topAnchor),
-            overlay.bottomAnchor.constraint(equalTo: container.bottomAnchor)
-        ])
+        scrollView.documentView = docContainer
+        scrollView.contentView.postsBoundsChangedNotifications = true
 
+        context.coordinator.scrollView = scrollView
+        context.coordinator.docContainer = docContainer
         context.coordinator.imageView = imageView
         context.coordinator.overlayView = overlay
+        context.coordinator.installObservers()
         context.coordinator.analyze(image: image)
-        return container
+        return scrollView
     }
 
-    func updateNSView(_ nsView: NSView, context: Context) {
+    func updateNSView(_ scrollView: NSScrollView, context: Context) {
+        context.coordinator.parent = self
+        if let doc = context.coordinator.docContainer, scrollView.bounds.width > 10 && scrollView.bounds.height > 10 {
+            if doc.frame.size != scrollView.bounds.size && abs(scrollView.magnification - 1.0) < 0.02 {
+                doc.frame = NSRect(origin: .zero, size: scrollView.bounds.size)
+            }
+        }
         if context.coordinator.currentImage !== image {
             context.coordinator.analyze(image: image)
+        }
+        if abs(scrollView.magnification - requestedMagnification) > 0.02 {
+            context.coordinator.isProgrammaticZoom = true
+            scrollView.magnification = requestedMagnification
+            context.coordinator.isProgrammaticZoom = false
+            context.coordinator.publishViewport()
         }
     }
 
     @MainActor
     final class Coordinator {
+        var parent: HardwareZoomHDRImageContainer
+        weak var scrollView: NSScrollView?
+        weak var docContainer: NSView?
         weak var imageView: NSImageView?
         weak var overlayView: ImageAnalysisOverlayView?
         var currentImage: NSImage?
+        var isProgrammaticZoom = false
+
         private let analyzer = ImageAnalyzer()
         private var analysisTask: Task<Void, Never>?
+        private var observers: [NSObjectProtocol] = []
+
+        init(parent: HardwareZoomHDRImageContainer) {
+            self.parent = parent
+        }
+
+        deinit {
+            for obs in observers {
+                NotificationCenter.default.removeObserver(obs)
+            }
+        }
+
+        func installObservers() {
+            guard let scrollView else { return }
+            let nc = NotificationCenter.default
+            observers.append(
+                nc.addObserver(forName: NSView.boundsDidChangeNotification, object: scrollView.contentView, queue: .main) { [weak self] _ in
+                    MainActor.assumeIsolated {
+                        self?.handleScrollOrMagnify()
+                    }
+                }
+            )
+            observers.append(
+                nc.addObserver(forName: NSScrollView.didEndLiveMagnifyNotification, object: scrollView, queue: .main) { [weak self] _ in
+                    MainActor.assumeIsolated {
+                        self?.handleScrollOrMagnify()
+                    }
+                }
+            )
+        }
+
+        private func handleScrollOrMagnify() {
+            guard !isProgrammaticZoom, let scrollView else { return }
+            if abs(parent.requestedMagnification - scrollView.magnification) > 0.015 {
+                parent.requestedMagnification = scrollView.magnification
+            }
+            publishViewport()
+        }
+
+        func publishViewport() {
+            guard let scrollView, let doc = docContainer else { return }
+            let docBounds = doc.bounds
+            guard docBounds.width > 1, docBounds.height > 1 else { return }
+            let vis = scrollView.documentVisibleRect
+            let nx = min(max(vis.minX / docBounds.width, 0), 1)
+            // Flip Y to top-left normalized coordinates for SwiftUI minimap
+            let ny = min(max(1.0 - (vis.maxY / docBounds.height), 0), 1)
+            let nw = min(max(vis.width / docBounds.width, 0.05), 1)
+            let nh = min(max(vis.height / docBounds.height, 0.05), 1)
+            let rect = CGRect(x: nx, y: ny, width: nw, height: nh)
+            if parent.visibleNormalizedRect != rect {
+                parent.visibleNormalizedRect = rect
+            }
+        }
 
         func analyze(image: NSImage) {
             currentImage = image
+            if let scrollView, scrollView.bounds.width > 10 {
+                docContainer?.frame = NSRect(origin: .zero, size: scrollView.bounds.size)
+            }
             imageView?.image = image
             overlayView?.analysis = nil
             analysisTask?.cancel()

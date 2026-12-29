@@ -4,8 +4,12 @@ import PDFKit
 import SwiftUI
 import UniformTypeIdentifiers
 
-/// 100% Native `PDFKit` Reader & Essential PDF Toolkit Window featuring Liquid Glass `NavigationSplitView`,
-/// outline & thumbnail sidebar, standard PDF annotations, page reordering/rotation, merge/split, and compression.
+/// 100% Native `PDFKit` Reader & Essential PDF Toolkit Window featuring:
+/// - Liquid Glass `NavigationSplitView` sidebar & top chrome, Zero-Bleed clean PDF page canvas
+/// - Encrypted PDF top unlock banner + 1-click **Remove Known Password Export (`writeDecrypted`)**
+/// - Drag-and-drop thumbnail page reordering & external Image / PDF insertion
+/// - Auto-Crop White Margins (`autoCropMargins`) & Tamper-Proof Annotation/Signature Flattening (`flattenDocument`)
+/// - Smart Dark Mode, Vector Ink Signature Pad, Offline Compression, and Searchable Dual-Layer Vision OCR PDF
 @MainActor
 public final class PDFToolkitCoordinator {
     public static let shared = PDFToolkitCoordinator()
@@ -22,7 +26,7 @@ public final class PDFToolkitCoordinator {
         window.title = url?.lastPathComponent ?? "Prism PDF 阅读与工具箱"
         window.styleMask = [.titled, .closable, .resizable, .miniaturizable, .fullSizeContentView]
         window.tabbingMode = .preferred
-        window.setContentSize(NSSize(width: 1080, height: 740))
+        window.setContentSize(NSSize(width: 1100, height: 750))
         window.center()
         window.setFrameAutosaveName("PrismPDFToolkitWindow")
         openWindows.append(window)
@@ -38,6 +42,8 @@ private final class PDFViewBridgeHolder {
 public struct PDFToolkitWorkspaceView: View {
     @State private var documentURL: URL?
     @State private var pdfDocument: PDFDocument?
+    @State private var isDocumentLocked: Bool = false
+    @State private var unlockPasswordInput: String = ""
     @State private var bridge = PDFViewBridgeHolder()
     @State private var sidebarTab: SidebarMode = .thumbnails
     @State private var displayMode: PDFDisplayMode = .singlePageContinuous
@@ -46,8 +52,12 @@ public struct PDFToolkitWorkspaceView: View {
     @State private var searchMatches: [PDFSelection] = []
     @State private var currentPageIndex: Int = 0
     @State private var pageCount: Int = 0
+    @State private var thumbnailRevision: Int = 0
+
     @State private var showEncryptSheet: Bool = false
+    @State private var showDecryptExportSheet: Bool = false
     @State private var passwordInput: String = ""
+    @State private var decryptKnownPassword: String = ""
     @State private var showSplitSheet: Bool = false
     @State private var showSignatureSheet: Bool = false
     @State private var splitStartPage: Int = 1
@@ -69,24 +79,32 @@ public struct PDFToolkitWorkspaceView: View {
     public var body: some View {
         NavigationSplitView {
             sidebarContent
-                .navigationSplitViewColumnWidth(min: 210, ideal: 240, max: 320)
+                .navigationSplitViewColumnWidth(min: 215, ideal: 245, max: 320)
         } detail: {
-            ZStack(alignment: .bottom) {
-                if let doc = pdfDocument {
-                    NativePDFKitContainer(
-                        document: doc,
-                        displayMode: displayMode,
-                        smartDarkMode: smartDarkMode,
-                        bridge: bridge,
-                        onPageChanged: { idx in
-                            currentPageIndex = idx
-                        }
-                    )
+            VStack(spacing: 0) {
+                if isDocumentLocked {
+                    lockedPDFUnlockBanner
+                }
 
-                    floatingAnnotationAndPageBar
-                        .padding(.bottom, 14)
-                } else {
-                    emptyPDFDropZone
+                ZStack(alignment: .bottom) {
+                    if let doc = pdfDocument {
+                        NativePDFKitContainer(
+                            document: doc,
+                            displayMode: displayMode,
+                            smartDarkMode: smartDarkMode,
+                            bridge: bridge,
+                            onPageChanged: { idx in
+                                currentPageIndex = idx
+                            }
+                        )
+
+                        if !isDocumentLocked {
+                            floatingAnnotationAndPageBar
+                                .padding(.bottom, 14)
+                        }
+                    } else {
+                        emptyPDFDropZone
+                    }
                 }
             }
         }
@@ -111,7 +129,7 @@ public struct PDFToolkitWorkspaceView: View {
                 } label: {
                     Label("手写签名", systemImage: "signature")
                 }
-                .disabled(pdfDocument == nil)
+                .disabled(pdfDocument == nil || isDocumentLocked)
                 .help("使用触控板/鼠标绘制矢量签名并盖章到当前页")
 
                 Menu("阅读视图") {
@@ -130,34 +148,57 @@ public struct PDFToolkitWorkspaceView: View {
                         splitEndPage = max(pageCount, 1)
                         showSplitSheet = true
                     }
-                    .disabled(pdfDocument == nil)
+                    .disabled(pdfDocument == nil || isDocumentLocked)
+
+                    Button("一键智能裁切全书页面白边") {
+                        runAutoCropMargins()
+                    }
+                    .disabled(pdfDocument == nil || isDocumentLocked)
+
+                    Button("复位页面白边裁切") {
+                        resetCropMargins()
+                    }
+                    .disabled(pdfDocument == nil || isDocumentLocked)
+
+                    Divider()
 
                     Menu("离线压缩瘦身导出") {
                         ForEach(PDFOperationsService.CompressionQuality.allCases) { q in
                             Button(q.rawValue) { runCompressFlow(quality: q) }
                         }
                     }
-                    .disabled(pdfDocument == nil)
+                    .disabled(pdfDocument == nil || isDocumentLocked)
 
                     Button("加密并设置打开密码...") {
                         passwordInput = ""
                         showEncryptSheet = true
                     }
-                    .disabled(pdfDocument == nil)
+                    .disabled(pdfDocument == nil || isDocumentLocked)
+
+                    Button("移除已知密码导出无锁副本...") {
+                        decryptKnownPassword = unlockPasswordInput
+                        showDecryptExportSheet = true
+                    }
+                    .disabled(documentURL == nil && pdfDocument == nil)
+
+                    Button("固化全部批注与签名防篡改导出...") {
+                        runFlattenExport()
+                    }
+                    .disabled(pdfDocument == nil || isDocumentLocked)
 
                     Button("导出所有页为 PNG 图片...") { runExportImagesFlow() }
-                        .disabled(pdfDocument == nil)
+                        .disabled(pdfDocument == nil || isDocumentLocked)
 
                     Divider()
 
                     Button("扫描件离线 OCR 提取全文...") { runFullDocumentOCR() }
-                        .disabled(pdfDocument == nil)
+                        .disabled(pdfDocument == nil || isDocumentLocked)
 
                     Button("导出双层可搜索 OCR PDF...") { runExportSearchableOCRPDF() }
-                        .disabled(pdfDocument == nil)
+                        .disabled(pdfDocument == nil || isDocumentLocked)
                 }
 
-                if pdfDocument != nil {
+                if pdfDocument != nil && !isDocumentLocked {
                     Button("保存修改") {
                         saveCurrentDocument()
                     }
@@ -166,6 +207,9 @@ public struct PDFToolkitWorkspaceView: View {
         }
         .sheet(isPresented: $showEncryptSheet) {
             encryptSheetView
+        }
+        .sheet(isPresented: $showDecryptExportSheet) {
+            decryptExportSheetView
         }
         .sheet(isPresented: $showSplitSheet) {
             splitSheetView
@@ -182,6 +226,7 @@ public struct PDFToolkitWorkspaceView: View {
                             onto: page
                         )
                         bridge.pdfView?.layoutDocumentView()
+                        thumbnailRevision += 1
                         statusBanner = "已插入矢量手写签名到第 \(currentPageIndex + 1) 页"
                     }
                 },
@@ -205,7 +250,66 @@ public struct PDFToolkitWorkspaceView: View {
         }
     }
 
-    // MARK: - Sidebar
+    // MARK: - Encrypted PDF Top Unlock Banner
+
+    private var lockedPDFUnlockBanner: some View {
+        HStack(spacing: 10) {
+            Image(systemName: "lock.doc.fill")
+                .foregroundStyle(.orange)
+                .font(.title3)
+            Text("当前 PDF 受密码保护：")
+                .font(.subheadline.weight(.semibold))
+
+            SecureField("输入已知密码解锁阅读或导出无锁版...", text: $unlockPasswordInput)
+                .textFieldStyle(.roundedBorder)
+                .frame(width: 240)
+                .onSubmit {
+                    attemptInPlaceUnlock()
+                }
+
+            Button("解锁阅读") {
+                attemptInPlaceUnlock()
+            }
+            .buttonStyle(.glassProminent)
+            .controlSize(.small)
+            .disabled(unlockPasswordInput.isEmpty)
+
+            Button("解锁并另存无密码 PDF...") {
+                decryptKnownPassword = unlockPasswordInput
+                exportDecryptedPDF()
+            }
+            .buttonStyle(.glass)
+            .controlSize(.small)
+            .disabled(unlockPasswordInput.isEmpty || documentURL == nil)
+
+            Spacer()
+
+            if let statusBanner {
+                Text(statusBanner)
+                    .font(.caption)
+                    .foregroundStyle(.orange)
+            }
+        }
+        .padding(.horizontal, 16)
+        .padding(.vertical, 10)
+        .background(.ultraThinMaterial)
+    }
+
+    private func attemptInPlaceUnlock() {
+        guard let doc = pdfDocument else { return }
+        if doc.unlock(withPassword: unlockPasswordInput) {
+            isDocumentLocked = doc.isLocked
+            pageCount = doc.pageCount
+            bridge.pdfView?.document = doc
+            bridge.pdfView?.layoutDocumentView()
+            thumbnailRevision += 1
+            statusBanner = "密码验证通过，已解锁共 \(doc.pageCount) 页"
+        } else {
+            statusBanner = "密码错误，请重试"
+        }
+    }
+
+    // MARK: - Sidebar (With Drag-Reorder & External Image/PDF Drop Insertion)
 
     private var sidebarContent: some View {
         VStack(spacing: 8) {
@@ -230,22 +334,33 @@ public struct PDFToolkitWorkspaceView: View {
     }
 
     private var thumbnailOrganizerList: some View {
-        ScrollView {
-            LazyVStack(spacing: 10) {
-                if let doc = pdfDocument {
-                    ForEach(0..<pageCount, id: \.self) { idx in
-                        if let page = doc.page(at: idx) {
-                            pageThumbnailCard(doc: doc, page: page, index: idx)
+        let _ = thumbnailRevision
+        return VStack(spacing: 4) {
+            if pdfDocument != nil && !isDocumentLocked {
+                Text("拖拽缩略图可重排 · 拖入图片/PDF 可插页")
+                    .font(.system(size: 10.5))
+                    .foregroundStyle(.secondary)
+            }
+            ScrollView {
+                LazyVStack(spacing: 10) {
+                    if let doc = pdfDocument, !isDocumentLocked {
+                        ForEach(0..<pageCount, id: \.self) { idx in
+                            if let page = doc.page(at: idx) {
+                                pageThumbnailCard(doc: doc, page: page, index: idx)
+                            }
                         }
                     }
                 }
+                .padding(10)
             }
-            .padding(10)
+            .dropDestination(for: URL.self) { urls, _ in
+                insertDroppedPages(urls: urls, at: min(currentPageIndex + 1, max(pageCount, 0)))
+            }
         }
     }
 
     private func pageThumbnailCard(doc: PDFDocument, page: PDFPage, index: Int) -> some View {
-        let thumb = page.thumbnail(of: NSSize(width: 140, height: 190), for: .mediaBox)
+        let thumb = page.thumbnail(of: NSSize(width: 140, height: 190), for: .cropBox)
         return VStack(spacing: 6) {
             Image(nsImage: thumb)
                 .resizable()
@@ -266,6 +381,7 @@ public struct PDFToolkitWorkspaceView: View {
                 Button {
                     page.rotation = (page.rotation + 90) % 360
                     bridge.pdfView?.layoutDocumentView()
+                    thumbnailRevision += 1
                 } label: {
                     Image(systemName: "rotate.right")
                 }
@@ -274,8 +390,7 @@ public struct PDFToolkitWorkspaceView: View {
 
                 if index > 0 {
                     Button {
-                        doc.exchangePage(at: index, withPageAt: index - 1)
-                        currentPageIndex = index - 1
+                        movePage(in: doc, from: index, to: index - 1)
                     } label: {
                         Image(systemName: "arrow.up")
                     }
@@ -283,10 +398,22 @@ public struct PDFToolkitWorkspaceView: View {
                     .help("上移一页")
                 }
 
+                if index < pageCount - 1 {
+                    Button {
+                        movePage(in: doc, from: index, to: index + 1)
+                    } label: {
+                        Image(systemName: "arrow.down")
+                    }
+                    .buttonStyle(.plain)
+                    .help("下移一页")
+                }
+
                 if pageCount > 1 {
                     Button {
                         doc.removePage(at: index)
                         pageCount = doc.pageCount
+                        currentPageIndex = min(currentPageIndex, max(pageCount - 1, 0))
+                        thumbnailRevision += 1
                     } label: {
                         Image(systemName: "trash")
                             .foregroundStyle(.red)
@@ -305,6 +432,58 @@ public struct PDFToolkitWorkspaceView: View {
             currentPageIndex = index
             bridge.pdfView?.go(to: page)
         }
+        .draggable("\(index)")
+        .dropDestination(for: String.self) { items, _ in
+            guard let first = items.first, let fromIdx = Int(first), fromIdx != index else {
+                return false
+            }
+            movePage(in: doc, from: fromIdx, to: index)
+            return true
+        }
+    }
+
+    private func movePage(in doc: PDFDocument, from sourceIndex: Int, to targetIndex: Int) {
+        guard sourceIndex >= 0, sourceIndex < doc.pageCount,
+              targetIndex >= 0, targetIndex < doc.pageCount,
+              sourceIndex != targetIndex,
+              let movingPage = doc.page(at: sourceIndex) else { return }
+        doc.removePage(at: sourceIndex)
+        doc.insert(movingPage, at: targetIndex)
+        pageCount = doc.pageCount
+        currentPageIndex = targetIndex
+        bridge.pdfView?.go(to: movingPage)
+        bridge.pdfView?.layoutDocumentView()
+        thumbnailRevision += 1
+        statusBanner = "已将第 \(sourceIndex + 1) 页移至第 \(targetIndex + 1) 页"
+    }
+
+    private func insertDroppedPages(urls: [URL], at insertAt: Int) -> Bool {
+        guard let doc = pdfDocument, !isDocumentLocked else { return false }
+        var cursor = min(max(insertAt, 0), doc.pageCount)
+        var added = 0
+        for url in urls {
+            if url.pathExtension.lowercased() == "pdf", let srcDoc = PDFDocument(url: url), !srcDoc.isLocked {
+                for i in 0..<srcDoc.pageCount {
+                    if let pageCopy = srcDoc.page(at: i)?.copy() as? PDFPage {
+                        doc.insert(pageCopy, at: cursor)
+                        cursor += 1
+                        added += 1
+                    }
+                }
+            } else if let img = NSImage(contentsOf: url), let page = PDFPage(image: img) {
+                doc.insert(page, at: cursor)
+                cursor += 1
+                added += 1
+            }
+        }
+        if added > 0 {
+            pageCount = doc.pageCount
+            bridge.pdfView?.layoutDocumentView()
+            thumbnailRevision += 1
+            statusBanner = "已插入 \(added) 页到文档"
+            return true
+        }
+        return false
     }
 
     private var outlineListView: some View {
@@ -394,6 +573,12 @@ public struct PDFToolkitWorkspaceView: View {
                     Label("便签", systemImage: "note.text.badge.plus")
                 }
 
+                Button {
+                    runAutoCropMargins()
+                } label: {
+                    Label("裁白边", systemImage: "crop")
+                }
+
                 Divider().frame(height: 14)
 
                 Button {
@@ -418,6 +603,7 @@ public struct PDFToolkitWorkspaceView: View {
                     Text(statusBanner)
                         .font(.caption2)
                         .foregroundStyle(.secondary)
+                        .lineLimit(1)
                 }
             }
             .buttonStyle(.borderless)
@@ -433,9 +619,9 @@ public struct PDFToolkitWorkspaceView: View {
             Image(systemName: "doc.richtext.fill")
                 .font(.system(size: 56))
                 .foregroundStyle(.cyan)
-            Text("拖入 PDF 文档阅读批注，或直接使用上方工具箱合并/图片转 PDF")
+            Text("拖入 PDF 文档阅读批注/密码解锁，或使用上方工具箱合并/图片转 PDF")
                 .font(.title3.weight(.semibold))
-            Text("100% 原生 PDFKit 渲染 · 支持高亮下划线批注、页面重排旋转、离线瘦身压缩、密码加密与扫描件 OCR")
+            Text("100% 原生 PDFKit · 支持密码解锁与移除密码导出、拖拽缩略图重排、一键裁白边、批注签名防篡改固化与双层 OCR")
                 .font(.caption)
                 .foregroundStyle(.secondary)
             GlassEffectContainer(spacing: 12) {
@@ -468,12 +654,35 @@ public struct PDFToolkitWorkspaceView: View {
                     showEncryptSheet = false
                     exportEncryptedPDF()
                 }
-                .buttonStyle(.glassProminent)
+                .buttonStyle(.borderedProminent)
                 .disabled(passwordInput.isEmpty)
             }
         }
         .padding(20)
         .frame(width: 360)
+    }
+
+    private var decryptExportSheetView: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            Label("移除已知密码导出无锁 PDF", systemImage: "lock.open.fill")
+                .font(.headline)
+            Text("如果原文档受密码保护，请输入其已知打开密码以导出永久移除密码的副本。")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+            SecureField("输入原 PDF 打开密码（若已解锁可留空）", text: $decryptKnownPassword)
+                .textFieldStyle(.roundedBorder)
+            HStack {
+                Spacer()
+                Button("取消") { showDecryptExportSheet = false }
+                Button("导出无密码 PDF") {
+                    showDecryptExportSheet = false
+                    exportDecryptedPDF()
+                }
+                .buttonStyle(.borderedProminent)
+            }
+        }
+        .padding(20)
+        .frame(width: 390)
     }
 
     private var splitSheetView: some View {
@@ -491,7 +700,7 @@ public struct PDFToolkitWorkspaceView: View {
                     showSplitSheet = false
                     exportSplitRange()
                 }
-                .buttonStyle(.glassProminent)
+                .buttonStyle(.borderedProminent)
             }
         }
         .padding(20)
@@ -511,10 +720,72 @@ public struct PDFToolkitWorkspaceView: View {
         guard let doc = PDFDocument(url: url) else { return }
         documentURL = url
         pdfDocument = doc
+        isDocumentLocked = doc.isLocked
+        unlockPasswordInput = ""
         pageCount = doc.pageCount
         currentPageIndex = 0
         searchMatches = []
-        statusBanner = "已载入 \(doc.pageCount) 页"
+        thumbnailRevision += 1
+        statusBanner = doc.isLocked ? "文档已加密，请在顶部输入密码解锁" : "已载入 \(doc.pageCount) 页"
+    }
+
+    private func runAutoCropMargins() {
+        guard let doc = pdfDocument, !isDocumentLocked else { return }
+        let cropped = PDFOperationsService.autoCropMargins(document: doc)
+        bridge.pdfView?.displayBox = .cropBox
+        bridge.pdfView?.layoutDocumentView()
+        thumbnailRevision += 1
+        statusBanner = "已智能裁切 \(cropped) 页四周白边"
+    }
+
+    private func resetCropMargins() {
+        guard let doc = pdfDocument else { return }
+        for i in 0..<doc.pageCount {
+            if let page = doc.page(at: i) {
+                page.setBounds(page.bounds(for: .mediaBox), for: .cropBox)
+            }
+        }
+        bridge.pdfView?.layoutDocumentView()
+        thumbnailRevision += 1
+        statusBanner = "已恢复原始页面边距"
+    }
+
+    private func runFlattenExport() {
+        guard let doc = pdfDocument, !isDocumentLocked else { return }
+        let save = NSSavePanel()
+        save.allowedContentTypes = [.pdf]
+        let base = documentURL?.deletingPathExtension().lastPathComponent ?? "Document"
+        save.nameFieldStringValue = "\(base)-Flattened.pdf"
+        guard save.runModal() == .OK, let outURL = save.url else { return }
+
+        if PDFOperationsService.flattenDocument(document: doc, outputURL: outURL) {
+            statusBanner = "已固化批注与签名导出 \(outURL.lastPathComponent)"
+            NSWorkspace.shared.activateFileViewerSelecting([outURL])
+        }
+    }
+
+    private func exportDecryptedPDF() {
+        let save = NSSavePanel()
+        save.allowedContentTypes = [.pdf]
+        let base = documentURL?.deletingPathExtension().lastPathComponent ?? "Document"
+        save.nameFieldStringValue = "\(base)-Unlocked.pdf"
+        guard save.runModal() == .OK, let outURL = save.url else { return }
+
+        if let inputURL = documentURL {
+            if PDFOperationsService.writeDecrypted(
+                inputURL: inputURL,
+                password: decryptKnownPassword,
+                outputURL: outURL
+            ) {
+                loadPDF(from: outURL)
+                statusBanner = "已永久移除密码并载入 \(outURL.lastPathComponent)"
+                return
+            }
+        } else if let doc = pdfDocument, !doc.isLocked, doc.write(to: outURL) {
+            statusBanner = "已导出无密码副本 \(outURL.lastPathComponent)"
+            return
+        }
+        statusBanner = "移除密码失败：请确认输入的原密码正确"
     }
 
     private func applyTextMarkup(type: PDFAnnotationSubtype, color: NSColor) {
@@ -536,7 +807,7 @@ public struct PDFToolkitWorkspaceView: View {
 
     private func insertStickyNoteOnCurrentPage() {
         guard let page = bridge.pdfView?.currentPage else { return }
-        let box = page.bounds(for: .mediaBox)
+        let box = page.bounds(for: .cropBox)
         let noteBounds = CGRect(x: box.maxX - 48, y: box.maxY - 48, width: 28, height: 28)
         let note = PDFAnnotation(bounds: noteBounds, forType: .text, withProperties: nil)
         note.color = .systemYellow
@@ -702,6 +973,7 @@ private struct NativePDFKitContainer: NSViewRepresentable {
         pdfView.wantsLayer = true
         pdfView.autoScales = true
         pdfView.displaysPageBreaks = true
+        pdfView.displayBox = .cropBox
         pdfView.displayMode = displayMode
         pdfView.document = document
         applyDarkModeFilter(to: pdfView, enabled: smartDarkMode)

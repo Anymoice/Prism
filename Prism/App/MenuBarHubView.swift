@@ -1,14 +1,17 @@
 import AppKit
 import SwiftUI
 
-/// Menu Bar Control Center (`NSStatusItem` popover panel hosted inside `LiquidGlassPanel`)
-/// giving 1-click access to all 7 Prism native modules, live screen time, recent clipboard, and drag-and-drop file routing.
+/// Menu Bar 4×2 Bento Control Center (`NSStatusItem` popover panel hosted inside `LiquidGlassPanel`)
+/// giving 1-click access to all 8 Prism native modules, live active context strips, Focus Pomodoro,
+/// recent clipboard history, and smart multi-file drag-and-drop routing.
 public struct MenuBarHubView: View {
     private let settings = PrismSettings.shared
     private let recorder = ScreenRecorderEngine.shared
     private let clipboard = ClipboardService.shared
     private let wellness = WellnessCoordinator.shared
     private let pinned = PinnedImageManager.shared
+    private let mouseScroll = MouseScrollEngine.shared
+    private let archiveProgress = ArchiveJobProgress.shared
 
     public var onOpenWorkspace: ((PrismWorkspaceSection) -> Void)?
     public var onDismissHub: (() -> Void)?
@@ -22,58 +25,30 @@ public struct MenuBarHubView: View {
     }
 
     public var body: some View {
-        VStack(alignment: .leading, spacing: 14) {
+        VStack(alignment: .leading, spacing: 12) {
             headerBar
 
-            quickActionGrid
+            bento4x2ActionGrid
 
-            if !pinned.activePanels.isEmpty {
-                HStack {
-                    Label("桌面有 \(pinned.activePanels.count) 张置顶贴图", systemImage: "pin.fill")
-                        .font(.caption.weight(.medium))
-                    Spacer()
-                    Button(pinned.allHidden ? "全部显示" : "全部隐藏") {
-                        pinned.toggleHideShowAll()
-                    }
-                    .buttonStyle(.glass)
-                    .controlSize(.mini)
-                    Button("解锁穿透") {
-                        pinned.unlockAllClickThroughPanels()
-                    }
-                    .buttonStyle(.glass)
-                    .controlSize(.mini)
-                    Button("全关") {
-                        pinned.closeAll()
-                    }
-                    .buttonStyle(.glass)
-                    .controlSize(.mini)
-                }
-                .padding(.horizontal, 10)
-                .padding(.vertical, 6)
-                .background(RoundedRectangle(cornerRadius: 10).fill(.primary.opacity(0.06)))
-            }
-
-            if settings.isWellnessEnabled {
-                wellnessStatusStrip
-            }
+            activeContextStrips
 
             if settings.isClipboardEnabled {
                 recentClipboardSection
             }
 
-            universalFileDropStrip
+            bottomDualBentoRow
 
-            Divider()
+            Divider().opacity(0.35)
 
             footerActions
         }
         .padding(16)
-        .frame(width: 356)
+        .frame(width: 376)
     }
 
     private var headerBar: some View {
         let updater = GitHubUpdateChecker.shared
-        return HStack {
+        return HStack(spacing: 8) {
             Image(systemName: "prism.fill")
                 .foregroundStyle(.primary)
                 .font(.title3)
@@ -113,25 +88,30 @@ public struct MenuBarHubView: View {
         }
     }
 
-    private var quickActionGrid: some View {
-        GlassEffectContainer(spacing: 8) {
+    // MARK: - 4×2 Bento Grid Covering All 8 Modules
+
+    private var bento4x2ActionGrid: some View {
+        let scrollActive = settings.isMouseScrollEnabled && !mouseScroll.isTemporarilyPaused
+        let scrollSubtitle: String = {
+            if !settings.isMouseScrollEnabled { return "已关闭" }
+            return mouseScroll.isTemporarilyPaused ? "已暂停" : "运行中"
+        }()
+        let scrollTint: Color? = {
+            if !settings.isMouseScrollEnabled { return nil }
+            return mouseScroll.isTemporarilyPaused ? .orange : .green
+        }()
+
+        return GlassEffectContainer(spacing: 8) {
             VStack(spacing: 8) {
                 HStack(spacing: 8) {
                     hubTile(title: "区域截图", subtitle: "⌥A", icon: "crop", enabled: settings.isCaptureEnabled) {
                         onDismissHub?()
                         ScreenshotCoordinator.shared.startCapture(mode: .interactiveArea)
                     }
-                    hubTile(title: "窗口截图", subtitle: "⌥W", icon: "macwindow", enabled: settings.isCaptureEnabled) {
+                    hubTile(title: "截图翻译", subtitle: "离线神经", icon: "character.bubble", enabled: settings.isCaptureEnabled) {
                         onDismissHub?()
-                        ScreenshotCoordinator.shared.startCapture(mode: .interactiveWindow)
+                        ScreenshotCoordinator.shared.startCapture(mode: .interactiveTranslate)
                     }
-                    hubTile(title: "截图 OCR", subtitle: "⌥O", icon: "text.viewfinder", enabled: settings.isCaptureEnabled) {
-                        onDismissHub?()
-                        ScreenshotCoordinator.shared.startCapture(mode: .interactiveOCR)
-                    }
-                }
-
-                HStack(spacing: 8) {
                     hubTile(
                         title: recorder.isRecording ? "停止录屏" : "高清录屏",
                         subtitle: recorder.isRecording ? "\(recorder.elapsedSeconds)s" : "⌥R",
@@ -146,24 +126,34 @@ public struct MenuBarHubView: View {
                         onDismissHub?()
                         clipboard.toggleQuickPanel()
                     }
-                    hubTile(title: "解压缩", subtitle: "浏览/打包", icon: "doc.zipper", enabled: settings.isArchiveEnabled) {
-                        onDismissHub?()
-                        ArchiveCoordinator.shared.openBrowserWindow()
-                    }
                 }
 
                 HStack(spacing: 8) {
-                    hubTile(title: "HDR 看图", subtitle: "实况文本", icon: "photo.on.rectangle", enabled: settings.isImageViewerEnabled) {
+                    hubTile(
+                        title: "鼠标滚轮",
+                        subtitle: scrollSubtitle,
+                        icon: scrollActive ? "computermouse.fill" : "computermouse",
+                        tint: scrollTint,
+                        enabled: true
+                    ) {
+                        if !settings.isMouseScrollEnabled {
+                            settings.isMouseScrollEnabled = true
+                            mouseScroll.isTemporarilyPaused = false
+                        } else {
+                            mouseScroll.isTemporarilyPaused.toggle()
+                        }
+                    }
+                    hubTile(title: "解压缩", subtitle: "加密/预览", icon: "doc.zipper", enabled: settings.isArchiveEnabled) {
+                        onDismissHub?()
+                        ArchiveCoordinator.shared.openBrowserWindow()
+                    }
+                    hubTile(title: "HDR 看图", subtitle: "对比/转换", icon: "photo.on.rectangle", enabled: settings.isImageViewerEnabled) {
                         onDismissHub?()
                         ImageViewerCoordinator.shared.openImage()
                     }
-                    hubTile(title: "PDF 工具箱", subtitle: "阅读/瘦身", icon: "doc.richtext", enabled: settings.isPDFToolkitEnabled) {
+                    hubTile(title: "PDF 工具", subtitle: "解密/OCR", icon: "doc.richtext", enabled: settings.isPDFToolkitEnabled) {
                         onDismissHub?()
                         PDFToolkitCoordinator.shared.openDocument()
-                    }
-                    hubTile(title: "立即护眼", subtitle: "⌥B", icon: "eye", enabled: settings.isWellnessEnabled) {
-                        onDismissHub?()
-                        wellness.triggerBreakNow(kind: .micro)
                     }
                 }
             }
@@ -181,14 +171,15 @@ public struct MenuBarHubView: View {
         Button(action: action) {
             VStack(spacing: 4) {
                 Image(systemName: icon)
-                    .font(.title3)
+                    .font(.system(size: 16, weight: .semibold))
                     .foregroundStyle(tint ?? .primary)
                 Text(title)
-                    .font(.caption.weight(.semibold))
+                    .font(.system(size: 11, weight: .semibold))
                     .lineLimit(1)
                 Text(subtitle)
-                    .font(.system(size: 10, design: .monospaced))
+                    .font(.system(size: 9.5, design: .monospaced))
                     .foregroundStyle(.secondary)
+                    .lineLimit(1)
             }
             .frame(maxWidth: .infinity)
             .padding(.vertical, 8)
@@ -198,37 +189,87 @@ public struct MenuBarHubView: View {
         .disabled(!enabled)
     }
 
-    private var wellnessStatusStrip: some View {
-        HStack(spacing: 10) {
-            Image(systemName: "hourglass")
-                .foregroundStyle(.cyan)
-            VStack(alignment: .leading, spacing: 2) {
-                Text("今日用屏 \(WellnessCoordinator.formatDuration(wellness.todayTotalSeconds))")
-                    .font(.caption.weight(.semibold))
-                Text("距下次护眼 \(wellness.secondsUntilNextMicroBreak / 60)分\(wellness.secondsUntilNextMicroBreak % 60)秒")
-                    .font(.caption2)
-                    .foregroundStyle(.secondary)
+    // MARK: - Dynamic Active Context Strips
+
+    @ViewBuilder
+    private var activeContextStrips: some View {
+        if !pinned.activePanels.isEmpty {
+            HStack(spacing: 6) {
+                Label("\(pinned.activePanels.count) 张置顶贴图", systemImage: "pin.fill")
+                    .font(.caption.weight(.medium))
+                Spacer()
+                Button(pinned.allHidden ? "全显" : "全隐") {
+                    pinned.toggleHideShowAll()
+                }
+                .buttonStyle(.glass)
+                .controlSize(.mini)
+                Button("解穿透") {
+                    pinned.unlockAllClickThroughPanels()
+                }
+                .buttonStyle(.glass)
+                .controlSize(.mini)
+                Button("全关") {
+                    pinned.closeAll()
+                }
+                .buttonStyle(.glass)
+                .controlSize(.mini)
             }
-            Spacer()
-            Button("统计看板") {
-                onDismissHub?()
-                onOpenWorkspace?(.wellness)
-            }
-            .buttonStyle(.glass)
-            .controlSize(.mini)
+            .padding(.horizontal, 10)
+            .padding(.vertical, 6)
+            .background(RoundedRectangle(cornerRadius: 10).fill(.primary.opacity(0.06)))
         }
-        .padding(10)
-        .background(RoundedRectangle(cornerRadius: 12).fill(.primary.opacity(0.05)))
+
+        if !clipboard.pasteStack.isEmpty {
+            HStack(spacing: 6) {
+                Label("粘贴队列剩余 \(clipboard.pasteStack.count) 条", systemImage: "text.line.first.and.arrowtriangle.forward")
+                    .font(.caption.weight(.medium))
+                    .foregroundStyle(.cyan)
+                Spacer()
+                Button("粘贴下一条") {
+                    onDismissHub?()
+                    clipboard.pasteNextFromStack()
+                }
+                .buttonStyle(.glassProminent)
+                .controlSize(.mini)
+                Button("清空") {
+                    clipboard.clearPasteStack()
+                }
+                .buttonStyle(.glass)
+                .controlSize(.mini)
+            }
+            .padding(.horizontal, 10)
+            .padding(.vertical, 6)
+            .background(RoundedRectangle(cornerRadius: 10).fill(.primary.opacity(0.06)))
+        }
+
+        if archiveProgress.isRunning {
+            HStack(spacing: 8) {
+                ProgressView(value: archiveProgress.fractionCompleted)
+                    .frame(width: 70)
+                Text(archiveProgress.statusText)
+                    .font(.caption2)
+                    .lineLimit(1)
+                Spacer()
+                Button("取消") {
+                    archiveProgress.cancelCurrentJob()
+                }
+                .buttonStyle(.glass)
+                .controlSize(.mini)
+            }
+            .padding(.horizontal, 10)
+            .padding(.vertical, 6)
+            .background(RoundedRectangle(cornerRadius: 10).fill(.primary.opacity(0.06)))
+        }
     }
 
     private var recentClipboardSection: some View {
-        VStack(alignment: .leading, spacing: 6) {
+        VStack(alignment: .leading, spacing: 5) {
             HStack {
                 Text("最近剪贴板")
                     .font(.caption.weight(.semibold))
                     .foregroundStyle(.secondary)
                 Spacer()
-                Button("全部 (\(clipboard.items.count))") {
+                Button("全部 / 短语库 (\(clipboard.items.count))") {
                     onDismissHub?()
                     clipboard.toggleQuickPanel()
                 }
@@ -241,6 +282,7 @@ public struct MenuBarHubView: View {
                 Text("暂无剪贴板记录")
                     .font(.caption2)
                     .foregroundStyle(.secondary)
+                    .padding(.vertical, 2)
             } else {
                 ForEach(clipboard.items.prefix(3)) { item in
                     Button {
@@ -257,7 +299,7 @@ public struct MenuBarHubView: View {
                             Spacer()
                         }
                         .padding(.horizontal, 8)
-                        .padding(.vertical, 5)
+                        .padding(.vertical, 4.5)
                         .background(RoundedRectangle(cornerRadius: 8).fill(.primary.opacity(0.04)))
                     }
                     .buttonStyle(.plain)
@@ -266,27 +308,110 @@ public struct MenuBarHubView: View {
         }
     }
 
-    private var universalFileDropStrip: some View {
+    // MARK: - Dual Bottom Bento Cards (Wellness + Smart Multi-File Drop Zone)
+
+    private var bottomDualBentoRow: some View {
         HStack(spacing: 8) {
-            Image(systemName: "tray.and.arrow.down.fill")
-                .foregroundStyle(.cyan)
-            Text("拖入图片看图 / PDF 处理 / 压缩包秒解")
-                .font(.caption2)
-                .foregroundStyle(.secondary)
-            Spacer()
+            // Left Bento: Screen Time, Next Break / Pomodoro, +5m & Break Now
+            VStack(alignment: .leading, spacing: 6) {
+                HStack(spacing: 5) {
+                    Image(systemName: wellness.isPomodoroActive ? "flame.fill" : "hourglass")
+                        .foregroundStyle(wellness.isPomodoroActive ? .orange : .cyan)
+                        .font(.caption)
+                    Text(
+                        wellness.isPomodoroActive
+                            ? "番茄钟 \(wellness.pomodoroRemainingSeconds / 60):\(String(format: "%02d", wellness.pomodoroRemainingSeconds % 60))"
+                            : "用屏 \(WellnessCoordinator.formatDuration(wellness.todayTotalSeconds))"
+                    )
+                    .font(.caption.weight(.semibold))
+                    .lineLimit(1)
+                }
+
+                Text("距护眼 \(wellness.secondsUntilNextMicroBreak / 60)m\(wellness.secondsUntilNextMicroBreak % 60)s")
+                    .font(.caption2.monospacedDigit())
+                    .foregroundStyle(.secondary)
+
+                HStack(spacing: 5) {
+                    Button("+5m") {
+                        wellness.snoozeBreak(minutes: 5)
+                    }
+                    .buttonStyle(.glass)
+                    .controlSize(.mini)
+
+                    Button(wellness.isPomodoroActive ? "停番茄" : "番茄钟") {
+                        wellness.toggleFocusPomodoro()
+                    }
+                    .buttonStyle(.glass)
+                    .controlSize(.mini)
+
+                    Button("护眼") {
+                        onDismissHub?()
+                        wellness.triggerBreakNow(kind: .micro)
+                    }
+                    .buttonStyle(.glass)
+                    .controlSize(.mini)
+                }
+            }
+            .padding(10)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(RoundedRectangle(cornerRadius: 12, style: .continuous).fill(.primary.opacity(0.05)))
+
+            // Right Bento: Smart Multi-File Drop Zone
+            VStack(spacing: 5) {
+                Image(systemName: "tray.and.arrow.down.fill")
+                    .font(.title3)
+                    .foregroundStyle(.cyan)
+                Text("智能拖拽工作槽")
+                    .font(.caption.weight(.semibold))
+                Text("单文件打开 · 多图合PDF · 多文件打包ZIP")
+                    .font(.system(size: 9.5))
+                    .foregroundStyle(.secondary)
+                    .multilineTextAlignment(.center)
+                    .lineLimit(2)
+            }
+            .padding(10)
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .background(
+                RoundedRectangle(cornerRadius: 12, style: .continuous)
+                    .strokeBorder(style: StrokeStyle(lineWidth: 1, dash: [4, 3]))
+                    .foregroundStyle(.cyan.opacity(0.5))
+            )
+            .dropDestination(for: URL.self) { urls, _ in
+                guard !urls.isEmpty else { return false }
+                onDismissHub?()
+                handleSmartDrop(urls: urls)
+                return true
+            }
         }
-        .padding(10)
-        .frame(maxWidth: .infinity)
-        .background(
-            RoundedRectangle(cornerRadius: 10, style: .continuous)
-                .strokeBorder(style: StrokeStyle(lineWidth: 1, dash: [4, 3]))
-                .foregroundStyle(.secondary.opacity(0.4))
-        )
-        .dropDestination(for: URL.self) { urls, _ in
-            guard let first = urls.first else { return false }
-            onDismissHub?()
-            AppFileRouter.routeOpen(urls: [first])
-            return true
+    }
+
+    private func handleSmartDrop(urls: [URL]) {
+        if urls.count == 1, let single = urls.first {
+            AppFileRouter.routeOpen(urls: [single])
+            return
+        }
+
+        let allImages = urls.allSatisfy { FileAssociationManager.classifyFileCategory(for: $0) == .images }
+        if allImages {
+            let parent = urls[0].deletingLastPathComponent()
+            let outPDF = parent.appendingPathComponent("Prism-Merged-\(Int(Date().timeIntervalSince1970)).pdf")
+            PDFOperationsService.imagesToPDF(imageURLs: urls, outputURL: outPDF)
+            PDFToolkitCoordinator.shared.openDocument(at: outPDF)
+            return
+        }
+
+        let parent = urls[0].deletingLastPathComponent()
+        let outZIP = parent.appendingPathComponent("Prism-Packed-\(Int(Date().timeIntervalSince1970)).zip")
+        let strip = settings.stripMacMetadataOnCompress
+        Task { @MainActor in
+            if (try? await ArchiveEngine.createCleanArchive(
+                sources: urls,
+                destinationURL: outZIP,
+                format: .zip,
+                stripMacMetadata: strip
+            )) != nil {
+                NSWorkspace.shared.activateFileViewerSelecting([outZIP])
+            }
         }
     }
 
@@ -295,6 +420,13 @@ public struct MenuBarHubView: View {
             Button("打开 Prism 主工作台") {
                 onDismissHub?()
                 onOpenWorkspace?(.wellness)
+            }
+            .buttonStyle(.glass)
+            .controlSize(.small)
+
+            Button("窗口截图") {
+                onDismissHub?()
+                ScreenshotCoordinator.shared.startCapture(mode: .interactiveWindow)
             }
             .buttonStyle(.glass)
             .controlSize(.small)

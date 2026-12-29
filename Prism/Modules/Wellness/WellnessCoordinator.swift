@@ -4,6 +4,7 @@ import Foundation
 import Observation
 import SQLite3
 import SwiftUI
+import UniformTypeIdentifiers
 import UserNotifications
 
 public struct AppUsageSummary: Identifiable, Sendable {
@@ -11,13 +12,13 @@ public struct AppUsageSummary: Identifiable, Sendable {
     public let bundleID: String
     public let appName: String
     public let category: String
-    public let totalSeconds: Double
+    public var totalSeconds: Double
 }
 
 public struct HourlyUsageBucket: Identifiable, Sendable {
     public var id: Int { hour }
     public let hour: Int
-    public let minutes: Double
+    public var minutes: Double
 }
 
 public struct DailyUsageBucket: Identifiable, Sendable {
@@ -27,9 +28,8 @@ public struct DailyUsageBucket: Identifiable, Sendable {
     public let hours: Double
 }
 
-/// 100% offline event-driven Screen Time tracker & dual-track (20-20-20 Micro + Macro) Liquid Glass Break Reminder.
-/// Pauses on idle/lock/sleep, auto-defers breaks during screen recording or video meetings/presentations,
-/// and supports per-app daily time limit notifications.
+/// 100% offline event-driven Screen Time tracker, 30-second batched SQLite writer, Focus Pomodoro timer,
+/// per-app daily time limit notifier, and dual-track (20-20-20 Micro + 45+5 Macro) Liquid Glass Break Reminder.
 @MainActor
 @Observable
 public final class WellnessCoordinator {
@@ -54,6 +54,24 @@ public final class WellnessCoordinator {
         }
     }
 
+    public enum ReportExportFormat: String, CaseIterable, Sendable {
+        case csv = "CSV"
+        case json = "JSON"
+    }
+
+    private struct BufferedBucketKey: Hashable {
+        let dayKey: String
+        let bundleID: String
+        let hour: Int
+    }
+
+    private struct BufferedUsageEntry {
+        var appName: String
+        var category: String
+        var seconds: Double
+        var updatedAt: TimeInterval
+    }
+
     public private(set) var todayTotalSeconds: Double = 0
     public private(set) var todayApps: [AppUsageSummary] = []
     public private(set) var todayHourly: [HourlyUsageBucket] = []
@@ -64,9 +82,16 @@ public final class WellnessCoordinator {
     public private(set) var breakRemainingSeconds: Int = 0
     public private(set) var activeBreakKind: BreakKind = .micro
 
+    // Focus Pomodoro State + Menu Bar Title Callback
+    public private(set) var isPomodoroActive: Bool = false
+    public private(set) var pomodoroRemainingSeconds: Int = 25 * 60
+    public private(set) var completedPomodorosToday: Int = 0
+    public var onMenuBarTitleChanged: ((String?) -> Void)?
+
     private let db: PrismDatabase
     private var heartbeatTimer: DispatchSourceTimer?
     private var breakCountdownTask: Task<Void, Never>?
+    private var pomodoroTask: Task<Void, Never>?
     private var preBreakPanel: LiquidGlassPanel?
     private var breakOverlayPanels: [LiquidGlassPanel] = []
     private var isScreenAsleep: Bool = false
@@ -74,7 +99,10 @@ public final class WellnessCoordinator {
     private var preBreakShownForCurrentCycle: Bool = false
     private var workspaceObservers: [NSObjectProtocol] = []
     private var distributedObservers: [NSObjectProtocol] = []
+    private var appLifecycleObservers: [NSObjectProtocol] = []
     private var alertedLimitsToday: Set<String> = []
+    private var pendingBuffer: [BufferedBucketKey: BufferedUsageEntry] = [:]
+    private var ticksSinceLastSQLiteFlush: Int = 0
 
     private static let meetingOrPresentationBundleIDs: Set<String> = [
         "us.zoom.xos",
@@ -98,7 +126,9 @@ public final class WellnessCoordinator {
         if PrismSettings.shared.isWellnessEnabled {
             startTracking()
         } else {
+            flushPendingBufferToSQLite()
             stopTracking()
+            stopFocusPomodoro()
             dismissAllBreakPanels()
         }
     }
@@ -116,7 +146,10 @@ public final class WellnessCoordinator {
         let nc = NSWorkspace.shared.notificationCenter
         workspaceObservers.append(
             nc.addObserver(forName: NSWorkspace.screensDidSleepNotification, object: nil, queue: .main) { [weak self] _ in
-                MainActor.assumeIsolated { self?.isScreenAsleep = true }
+                MainActor.assumeIsolated {
+                    self?.isScreenAsleep = true
+                    self?.flushPendingBufferToSQLite()
+                }
             }
         )
         workspaceObservers.append(
@@ -126,7 +159,10 @@ public final class WellnessCoordinator {
         )
         workspaceObservers.append(
             nc.addObserver(forName: NSWorkspace.willSleepNotification, object: nil, queue: .main) { [weak self] _ in
-                MainActor.assumeIsolated { self?.isScreenAsleep = true }
+                MainActor.assumeIsolated {
+                    self?.isScreenAsleep = true
+                    self?.flushPendingBufferToSQLite()
+                }
             }
         )
         workspaceObservers.append(
@@ -141,12 +177,23 @@ public final class WellnessCoordinator {
         let dnc = DistributedNotificationCenter.default()
         distributedObservers.append(
             dnc.addObserver(forName: NSNotification.Name("com.apple.screenIsLocked"), object: nil, queue: .main) { [weak self] _ in
-                MainActor.assumeIsolated { self?.isScreenLocked = true }
+                MainActor.assumeIsolated {
+                    self?.isScreenLocked = true
+                    self?.flushPendingBufferToSQLite()
+                }
             }
         )
         distributedObservers.append(
             dnc.addObserver(forName: NSNotification.Name("com.apple.screenIsUnlocked"), object: nil, queue: .main) { [weak self] _ in
                 MainActor.assumeIsolated { self?.isScreenLocked = false }
+            }
+        )
+
+        appLifecycleObservers.append(
+            NotificationCenter.default.addObserver(forName: NSApplication.willTerminateNotification, object: nil, queue: .main) { [weak self] _ in
+                MainActor.assumeIsolated {
+                    self?.flushPendingBufferToSQLite()
+                }
             }
         )
 
@@ -164,21 +211,78 @@ public final class WellnessCoordinator {
     }
 
     public func stopTracking() {
+        flushPendingBufferToSQLite()
         heartbeatTimer?.cancel()
         heartbeatTimer = nil
         let nc = NSWorkspace.shared.notificationCenter
-        for obs in workspaceObservers {
-            nc.removeObserver(obs)
-        }
+        for obs in workspaceObservers { nc.removeObserver(obs) }
         workspaceObservers.removeAll()
         let dnc = DistributedNotificationCenter.default()
-        for obs in distributedObservers {
-            dnc.removeObserver(obs)
-        }
+        for obs in distributedObservers { dnc.removeObserver(obs) }
         distributedObservers.removeAll()
+        for obs in appLifecycleObservers { NotificationCenter.default.removeObserver(obs) }
+        appLifecycleObservers.removeAll()
     }
 
-    // MARK: - Heartbeat & AFK Detection
+    // MARK: - Focus Pomodoro (Menu Bar Live Countdown)
+
+    public func toggleFocusPomodoro(minutes: Int? = nil) {
+        if isPomodoroActive {
+            stopFocusPomodoro()
+        } else {
+            let mins = max(minutes ?? PrismSettings.shared.pomodoroDurationMinutes, 1)
+            startFocusPomodoro(minutes: mins)
+        }
+    }
+
+    public func startFocusPomodoro(minutes: Int) {
+        Task { _ = await PermissionsCenter.shared.requestNotificationsExplicitly() }
+        pomodoroTask?.cancel()
+        isPomodoroActive = true
+        pomodoroRemainingSeconds = max(minutes, 1) * 60
+        publishPomodoroMenuBarBadge()
+
+        pomodoroTask = Task { @MainActor [weak self] in
+            while !Task.isCancelled {
+                try? await Task.sleep(for: .seconds(1))
+                guard let self, self.isPomodoroActive else { break }
+                if self.pomodoroRemainingSeconds > 1 {
+                    self.pomodoroRemainingSeconds -= 1
+                    self.publishPomodoroMenuBarBadge()
+                } else {
+                    self.completedPomodorosToday += 1
+                    self.stopFocusPomodoro()
+                    NSSound(named: "Hero")?.play()
+                    self.sendLocalNotification(
+                        id: "prism.pomodoro.\(UUID().uuidString)",
+                        title: "专注番茄钟已完成！",
+                        body: "恭喜完成一轮深度专注，现在起身放松一下眼睛与肩颈吧。"
+                    )
+                    self.triggerBreakNow(kind: .macro)
+                    break
+                }
+            }
+        }
+    }
+
+    public func stopFocusPomodoro() {
+        isPomodoroActive = false
+        pomodoroTask?.cancel()
+        pomodoroTask = nil
+        onMenuBarTitleChanged?(nil)
+    }
+
+    private func publishPomodoroMenuBarBadge() {
+        guard isPomodoroActive else {
+            onMenuBarTitleChanged?(nil)
+            return
+        }
+        let mm = pomodoroRemainingSeconds / 60
+        let ss = pomodoroRemainingSeconds % 60
+        onMenuBarTitleChanged?(String(format: "🍅%02d:%02d", mm, ss))
+    }
+
+    // MARK: - Heartbeat, 30s Batched SQLite Persistence & AFK Detection
 
     private func processHeartbeat(intervalSeconds: Int) {
         guard !isScreenAsleep, !isScreenLocked, !isOnBreak else { return }
@@ -186,6 +290,7 @@ public final class WellnessCoordinator {
         let idleSeconds = CGEventSource.secondsSinceLastEventType(.combinedSessionState, eventType: .null)
         let threshold = Double(max(PrismSettings.shared.idleThresholdSeconds, 30))
         if idleSeconds >= threshold {
+            flushPendingBufferToSQLite()
             if idleSeconds >= 300 {
                 resetTimersFromSettings()
             }
@@ -196,8 +301,19 @@ public final class WellnessCoordinator {
            let bundleID = frontApp.bundleIdentifier {
             let name = frontApp.localizedName ?? bundleID
             let category = Self.classifyAppCategory(bundleID: bundleID, name: name)
-            recordActiveUsage(bundleID: bundleID, appName: name, category: category, deltaSeconds: Double(intervalSeconds))
+            recordActiveUsage(
+                bundleID: bundleID,
+                appName: name,
+                category: category,
+                deltaSeconds: Double(intervalSeconds),
+                flushImmediately: false
+            )
             checkAppDailyLimitIfNeeded(bundleID: bundleID, appName: name)
+        }
+
+        ticksSinceLastSQLiteFlush += 1
+        if ticksSinceLastSQLiteFlush >= 6 { // 6 * 5s = 30s batched SQLite flush (cuts disk writes by >83%)
+            flushPendingBufferToSQLite()
         }
 
         if isSmartDNDActive() {
@@ -240,16 +356,25 @@ public final class WellnessCoordinator {
         if let summary = todayApps.first(where: { $0.bundleID == bundleID }),
            summary.totalSeconds >= Double(limitMins * 60) {
             alertedLimitsToday.insert(dayKey)
-            let content = UNMutableNotificationContent()
-            content.title = "Prism 应用时长提醒"
-            content.body = "「\(appName)」今日活跃使用已达到 \(limitMins) 分钟限额，请注意劳逸结合。"
-            content.sound = .default
-            let req = UNNotificationRequest(identifier: dayKey, content: content, trigger: nil)
-            UNUserNotificationCenter.current().add(req)
+            sendLocalNotification(
+                id: dayKey,
+                title: "Prism 应用时长限额提醒",
+                body: "「\(appName)」今日活跃使用已达到 \(limitMins) 分钟限额，请注意劳逸结合。"
+            )
         }
     }
 
+    private func sendLocalNotification(id: String, title: String, body: String) {
+        let content = UNMutableNotificationContent()
+        content.title = title
+        content.body = body
+        content.sound = .default
+        let req = UNNotificationRequest(identifier: id, content: content, trigger: nil)
+        UNUserNotificationCenter.current().add(req)
+    }
+
     public func reloadWeeklyStats(referenceDate: Date = Date()) {
+        flushPendingBufferToSQLite()
         let cal = Calendar.current
         let shortFmt = DateFormatter()
         shortFmt.dateFormat = "MM/dd"
@@ -272,6 +397,64 @@ public final class WellnessCoordinator {
             buckets.append(DailyUsageBucket(dateKey: key, shortLabel: shortFmt.string(from: day), hours: totalSec / 3600.0))
         }
         weeklyDaily = buckets
+    }
+
+    // MARK: - Local CSV / JSON Report Exporter
+
+    public func exportUsageReport(format: ReportExportFormat) {
+        flushPendingBufferToSQLite()
+        let save = NSSavePanel()
+        save.nameFieldStringValue = "Prism-ScreenTime-\(Self.dayKeyString(for: Date())).\(format.rawValue.lowercased())"
+        guard save.runModal() == .OK, let outURL = save.url else { return }
+
+        struct SessionRow: Codable {
+            let day: String
+            let hour: Int
+            let bundleID: String
+            let appName: String
+            let category: String
+            let durationSeconds: Double
+        }
+
+        var rows: [SessionRow] = []
+        db.withConnection { conn in
+            let sql = """
+            SELECT day_key, hour_bucket, bundle_id, app_name, category, duration_seconds
+            FROM screen_time_sessions
+            ORDER BY day_key DESC, hour_bucket ASC, duration_seconds DESC
+            LIMIT 5000;
+            """
+            var stmt: OpaquePointer?
+            if sqlite3_prepare_v2(conn, sql, -1, &stmt, nil) == SQLITE_OK {
+                while sqlite3_step(stmt) == SQLITE_ROW {
+                    let day = sqlite3_column_text(stmt, 0).map { String(cString: $0) } ?? ""
+                    let hr = Int(sqlite3_column_int(stmt, 1))
+                    let bid = sqlite3_column_text(stmt, 2).map { String(cString: $0) } ?? ""
+                    let name = sqlite3_column_text(stmt, 3).map { String(cString: $0) } ?? ""
+                    let cat = sqlite3_column_text(stmt, 4).map { String(cString: $0) } ?? ""
+                    let secs = sqlite3_column_double(stmt, 5)
+                    rows.append(SessionRow(day: day, hour: hr, bundleID: bid, appName: name, category: cat, durationSeconds: secs))
+                }
+            }
+            sqlite3_finalize(stmt)
+        }
+
+        switch format {
+        case .csv:
+            var lines = ["day,hour,bundle_id,app_name,category,duration_seconds"]
+            for r in rows {
+                let safeName = r.appName.replacingOccurrences(of: "\"", with: "\"\"")
+                lines.append("\(r.day),\(r.hour),\"\(r.bundleID)\",\"\(safeName)\",\"\(r.category)\",\(Int(r.durationSeconds))")
+            }
+            try? lines.joined(separator: "\n").data(using: .utf8)?.write(to: outURL, options: .atomic)
+        case .json:
+            let enc = JSONEncoder()
+            enc.outputFormatting = [.prettyPrinted, .sortedKeys]
+            if let data = try? enc.encode(rows) {
+                try? data.write(to: outURL, options: .atomic)
+            }
+        }
+        NSWorkspace.shared.activateFileViewerSelecting([outURL])
     }
 
     // MARK: - Break Presentation (Pre-Break Capsule & Multi-Monitor Liquid Glass Overlay)
@@ -297,6 +480,7 @@ public final class WellnessCoordinator {
     }
 
     public func triggerBreakNow(kind: BreakKind) {
+        flushPendingBufferToSQLite()
         dismissAllBreakPanels()
         activeBreakKind = kind
         isOnBreak = true
@@ -390,7 +574,7 @@ public final class WellnessCoordinator {
         breakOverlayPanels.removeAll()
     }
 
-    // MARK: - SQLite Screen Time Storage
+    // MARK: - SQLite Screen Time Storage (With In-Memory Buffer + 30s Batched Commit)
 
     public static func classifyAppCategory(bundleID: String, name: String) -> String {
         let lower = bundleID.lowercased()
@@ -412,12 +596,62 @@ public final class WellnessCoordinator {
         return "系统与效率"
     }
 
-    public func recordActiveUsage(bundleID: String, appName: String, category: String, deltaSeconds: Double, date: Date = Date()) {
+    public func recordActiveUsage(
+        bundleID: String,
+        appName: String,
+        category: String,
+        deltaSeconds: Double,
+        date: Date = Date(),
+        flushImmediately: Bool = true
+    ) {
         let dayKey = Self.dayKeyString(for: date)
         let hour = Calendar.current.component(.hour, from: date)
         let now = date.timeIntervalSince1970
+        let key = BufferedBucketKey(dayKey: dayKey, bundleID: bundleID, hour: hour)
+
+        if var existing = pendingBuffer[key] {
+            existing.seconds += deltaSeconds
+            existing.appName = appName
+            existing.updatedAt = now
+            pendingBuffer[key] = existing
+        } else {
+            pendingBuffer[key] = BufferedUsageEntry(
+                appName: appName,
+                category: category,
+                seconds: deltaSeconds,
+                updatedAt: now
+            )
+        }
+
+        if flushImmediately {
+            flushPendingBufferToSQLite(referenceDate: date)
+        } else {
+            applyInMemoryIncrement(bundleID: bundleID, appName: appName, category: category, hour: hour, deltaSeconds: deltaSeconds)
+        }
+    }
+
+    private func applyInMemoryIncrement(bundleID: String, appName: String, category: String, hour: Int, deltaSeconds: Double) {
+        todayTotalSeconds += deltaSeconds
+        if let idx = todayApps.firstIndex(where: { $0.bundleID == bundleID }) {
+            todayApps[idx].totalSeconds += deltaSeconds
+            todayApps.sort { $0.totalSeconds > $1.totalSeconds }
+        } else {
+            todayApps.append(AppUsageSummary(bundleID: bundleID, appName: appName, category: category, totalSeconds: deltaSeconds))
+            todayApps.sort { $0.totalSeconds > $1.totalSeconds }
+        }
+        if todayHourly.indices.contains(hour) {
+            todayHourly[hour].minutes += deltaSeconds / 60.0
+        }
+    }
+
+    public func flushPendingBufferToSQLite(referenceDate: Date = Date()) {
+        ticksSinceLastSQLiteFlush = 0
+        guard !pendingBuffer.isEmpty else { return }
+        let snapshot = pendingBuffer
+        pendingBuffer.removeAll()
 
         db.withConnection { conn in
+            sqlite3_exec(conn, "BEGIN TRANSACTION;", nil, nil, nil)
             let sql = """
             INSERT INTO screen_time_sessions (day_key, bundle_id, app_name, category, duration_seconds, hour_bucket, updated_at)
             VALUES (?, ?, ?, ?, ?, ?, ?)
@@ -428,21 +662,29 @@ public final class WellnessCoordinator {
             """
             var stmt: OpaquePointer?
             if sqlite3_prepare_v2(conn, sql, -1, &stmt, nil) == SQLITE_OK {
-                sqlite3_bind_text(stmt, 1, (dayKey as NSString).utf8String, -1, nil)
-                sqlite3_bind_text(stmt, 2, (bundleID as NSString).utf8String, -1, nil)
-                sqlite3_bind_text(stmt, 3, (appName as NSString).utf8String, -1, nil)
-                sqlite3_bind_text(stmt, 4, (category as NSString).utf8String, -1, nil)
-                sqlite3_bind_double(stmt, 5, deltaSeconds)
-                sqlite3_bind_int(stmt, 6, Int32(hour))
-                sqlite3_bind_double(stmt, 7, now)
-                sqlite3_step(stmt)
+                for (key, val) in snapshot {
+                    sqlite3_reset(stmt)
+                    sqlite3_bind_text(stmt, 1, (key.dayKey as NSString).utf8String, -1, nil)
+                    sqlite3_bind_text(stmt, 2, (key.bundleID as NSString).utf8String, -1, nil)
+                    sqlite3_bind_text(stmt, 3, (val.appName as NSString).utf8String, -1, nil)
+                    sqlite3_bind_text(stmt, 4, (val.category as NSString).utf8String, -1, nil)
+                    sqlite3_bind_double(stmt, 5, val.seconds)
+                    sqlite3_bind_int(stmt, 6, Int32(key.hour))
+                    sqlite3_bind_double(stmt, 7, val.updatedAt)
+                    sqlite3_step(stmt)
+                }
             }
             sqlite3_finalize(stmt)
+            sqlite3_exec(conn, "COMMIT;", nil, nil, nil)
         }
-        reloadTodayStats(for: date)
+        reloadTodayStats(for: referenceDate, flushFirst: false)
     }
 
-    public func reloadTodayStats(for date: Date = Date()) {
+    public func reloadTodayStats(for date: Date = Date(), flushFirst: Bool = true) {
+        if flushFirst && !pendingBuffer.isEmpty {
+            flushPendingBufferToSQLite(referenceDate: date)
+            return
+        }
         let dayKey = Self.dayKeyString(for: date)
         var apps: [AppUsageSummary] = []
         var hourlyMap = [Int: Double]()
@@ -510,9 +752,10 @@ public final class WellnessCoordinator {
     }
 }
 
-// MARK: - Fullscreen Liquid Glass Breathing Break Overlay
+// MARK: - Fullscreen Liquid Glass Breathing Break Overlay (Respecting Reduce Motion)
 
 private struct BreakFullscreenOverlayView: View {
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     private let wellness = WellnessCoordinator.shared
     private let settings = PrismSettings.shared
     let onSkip: () -> Void
@@ -530,8 +773,11 @@ private struct BreakFullscreenOverlayView: View {
                 Circle()
                     .fill(Color.cyan.opacity(0.22))
                     .frame(width: 210, height: 210)
-                    .scaleEffect(breatheExpanded ? 1.18 : 0.84)
-                    .animation(.easeInOut(duration: 4.0).repeatForever(autoreverses: true), value: breatheExpanded)
+                    .scaleEffect(reduceMotion ? 1.0 : (breatheExpanded ? 1.18 : 0.84))
+                    .animation(
+                        reduceMotion ? nil : .easeInOut(duration: 4.0).repeatForever(autoreverses: true),
+                        value: breatheExpanded
+                    )
 
                 VStack(spacing: 6) {
                     Image(systemName: "leaf.fill")
@@ -567,7 +813,9 @@ private struct BreakFullscreenOverlayView: View {
         .padding(48)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .onAppear {
-            breatheExpanded = true
+            if !reduceMotion {
+                breatheExpanded = true
+            }
         }
     }
 }

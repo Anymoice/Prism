@@ -1,3 +1,5 @@
+import AppKit
+import CoreGraphics
 import Foundation
 import XCTest
 @testable import Prism
@@ -253,5 +255,134 @@ final class PrismCoreTests: XCTestCase {
                 compressedArchiveBytes: 2000
             )
         )
+    }
+
+    func testPrismLocalCryptoBinaryDataRoundTrip() {
+        let key = PrismLocalCrypto.loadOrCreateKey()
+        let rawPNG = Data([0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x11, 0x22, 0x33, 0x44])
+        let encrypted = PrismLocalCrypto.encryptData(rawPNG, using: key)
+        XCTAssertTrue(PrismLocalCrypto.isDataEncrypted(encrypted))
+        XCTAssertNotEqual(encrypted, rawPNG)
+        XCTAssertEqual(PrismLocalCrypto.decryptData(encrypted, using: key), rawPNG)
+        // Legacy unencrypted binary passes through safely
+        XCTAssertFalse(PrismLocalCrypto.isDataEncrypted(rawPNG))
+        XCTAssertEqual(PrismLocalCrypto.decryptData(rawPNG, using: key), rawPNG)
+    }
+
+    func testSnippetVariableExpansion() {
+        let fixedDate = Date(timeIntervalSince1970: 1_767_000_000)
+        let template = "Date={{date}} Clip={{clipboard}} ID={{uuid}}"
+        let expanded = SnippetVariableExpander.expand(
+            template,
+            clipboardText: "HelloPrism",
+            now: fixedDate,
+            fixedUUID: "0000-1111"
+        )
+        XCTAssertTrue(expanded.contains("Clip=HelloPrism"))
+        XCTAssertTrue(expanded.contains("ID=0000-1111"))
+        XCTAssertFalse(expanded.contains("{{date}}"))
+    }
+
+    func testMouseScrollProProfilesShiftHorizontalAndOptionFlywheel() {
+        let profile = PrismSettings.MouseScrollAppProfile(
+            bundleID: "com.figma.Desktop",
+            appName: "Figma",
+            isExcluded: false,
+            speedMultiplier: 1.5,
+            smoothOverride: false
+        )
+        let cfg = MouseScrollConfigSnapshot(
+            isEnabled: true,
+            isPaused: false,
+            reverseVertical: true,
+            reverseHorizontal: false,
+            smoothEnabled: true,
+            stepSize: 40,
+            speed: 1.0,
+            inertiaDuration: 0.28,
+            shiftHorizontalEnabled: true,
+            optionFlywheelEnabled: true,
+            sideButtonMode: .browserBackForward,
+            excludedBundleIDs: [],
+            appProfiles: ["com.figma.Desktop": profile],
+            currentFrontBundleID: "com.figma.Desktop"
+        )
+
+        XCTAssertFalse(MouseScrollMath.effectiveSmoothEnabled(for: cfg))
+
+        // Per-app 1.5x * Option 3x flywheel = 4.5x * 40 = 180
+        let turbo = MouseScrollMath.computeImpulse(
+            rawDeltaY: 1.0,
+            rawDeltaX: 0.0,
+            shiftHeld: false,
+            optionHeld: true,
+            config: cfg
+        )
+        XCTAssertEqual(turbo?.dy ?? 0, -180.0, accuracy: 0.01)
+
+        // Shift + vertical wheel redirects cleanly to horizontal dx
+        let horiz = MouseScrollMath.computeImpulse(
+            rawDeltaY: 1.0,
+            rawDeltaX: 0.0,
+            shiftHeld: true,
+            optionHeld: false,
+            config: cfg
+        )
+        XCTAssertEqual(horiz?.dy ?? 99, 0.0, accuracy: 0.01)
+        XCTAssertEqual(horiz?.dx ?? 0, -60.0, accuracy: 0.01)
+    }
+
+    func testMultiImageStitcherVerticalAndHorizontalDimensions() {
+        guard let ctx1 = CGContext(
+            data: nil, width: 100, height: 60, bitsPerComponent: 8, bytesPerRow: 0,
+            space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+        ),
+        let ctx2 = CGContext(
+            data: nil, width: 100, height: 80, bitsPerComponent: 8, bytesPerRow: 0,
+            space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+        ),
+        let img1 = ctx1.makeImage(),
+        let img2 = ctx2.makeImage() else {
+            XCTFail("Failed to allocate test CGImages")
+            return
+        }
+
+        let vStitch = MultiImageStitcher.stitch(images: [img1, img2], direction: .vertical, spacing: 10, padding: 8)
+        XCTAssertEqual(vStitch?.width, 116)
+        XCTAssertEqual(vStitch?.height, 60 + 80 + 10 + 16)
+
+        let hStitch = MultiImageStitcher.stitch(images: [img1, img2], direction: .horizontal, spacing: 10, padding: 0)
+        XCTAssertEqual(hStitch?.height, 80)
+    }
+
+    func testPinnedImageMagneticEdgeSnapping() {
+        let screen = NSRect(x: 0, y: 0, width: 1440, height: 900)
+        let sibling = NSRect(x: 200, y: 300, width: 200, height: 150)
+        // Near left screen edge (5pt <= 8pt threshold) -> snaps to x = 0
+        let nearScreenLeft = PinnedImageManager.snapRect(
+            NSRect(x: 5, y: 120, width: 180, height: 120),
+            screenVisibleFrame: screen,
+            siblingFrames: [sibling]
+        )
+        XCTAssertEqual(nearScreenLeft.origin.x, 0, accuracy: 0.01)
+
+        // Near right side of sibling (sibling.maxX + 6pt gap = 406, candidate at 410 -> snaps to 406)
+        let nearSibling = PinnedImageManager.snapRect(
+            NSRect(x: 410, y: 303, width: 180, height: 120),
+            screenVisibleFrame: screen,
+            siblingFrames: [sibling]
+        )
+        XCTAssertEqual(nearSibling.origin.x, 406, accuracy: 0.01)
+        XCTAssertEqual(nearSibling.origin.y, 300, accuracy: 0.01)
+    }
+
+    func testPrismURLSchemeRouter() {
+        XCTAssertEqual(PrismURLRouter.parseAction(from: URL(string: "prism://capture")!), .captureArea)
+        XCTAssertEqual(PrismURLRouter.parseAction(from: URL(string: "prism://capture/window")!), .captureWindow)
+        XCTAssertEqual(PrismURLRouter.parseAction(from: URL(string: "prism://translate")!), .captureTranslate)
+        XCTAssertEqual(PrismURLRouter.parseAction(from: URL(string: "prism://scroll/toggle")!), .toggleMouseScroll)
+        XCTAssertEqual(PrismURLRouter.parseAction(from: URL(string: "prism://pomodoro")!), .togglePomodoro)
+        XCTAssertEqual(PrismURLRouter.parseAction(from: URL(string: "prism://settings")!), .openWorkspace(.settings))
+        XCTAssertNil(PrismURLRouter.parseAction(from: URL(string: "https://example.com")!))
     }
 }

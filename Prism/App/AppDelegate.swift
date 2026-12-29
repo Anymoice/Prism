@@ -23,6 +23,63 @@ public enum AppFileRouter {
     }
 }
 
+/// Unit-testable `prism://` URL scheme parser & automation dispatcher (Raycast / Alfred / AppleScript / Shortcuts).
+public enum PrismURLRouter {
+    public enum Action: Equatable, Sendable {
+        case captureArea
+        case captureWindow
+        case captureFullScreen
+        case captureOCR
+        case captureTranslate
+        case toggleRecorder
+        case toggleClipboard
+        case toggleMouseScroll
+        case triggerBreak
+        case togglePomodoro
+        case openWorkspace(PrismWorkspaceSection)
+    }
+
+    public static func parseAction(from url: URL) -> Action? {
+        guard url.scheme?.lowercased() == "prism" else { return nil }
+        let host = (url.host ?? "").lowercased()
+        let pathParts = url.pathComponents
+            .map { $0.lowercased() }
+            .filter { $0 != "/" && !$0.isEmpty }
+        let sub = pathParts.first ?? ""
+
+        switch host {
+        case "capture":
+            switch sub {
+            case "window": return .captureWindow
+            case "fullscreen", "full": return .captureFullScreen
+            case "ocr": return .captureOCR
+            case "translate": return .captureTranslate
+            default: return .captureArea
+            }
+        case "translate":
+            return .captureTranslate
+        case "ocr":
+            return .captureOCR
+        case "record", "recorder":
+            return .toggleRecorder
+        case "clipboard":
+            return .toggleClipboard
+        case "scroll", "mousescroll":
+            return .toggleMouseScroll
+        case "break", "rest":
+            return .triggerBreak
+        case "pomodoro", "focus":
+            return .togglePomodoro
+        case "settings", "preferences":
+            return .openWorkspace(.settings)
+        case "workspace":
+            return .openWorkspace(.wellness)
+        default:
+            return nil
+        }
+    }
+}
+
 @MainActor
 public final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private var statusItem: NSStatusItem?
@@ -32,6 +89,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegat
     private var outsideClickMonitor: Any?
 
     public func applicationDidFinishLaunching(_ notification: Notification) {
+        NSApp.servicesProvider = self
         setupStatusBarItem()
         bindGlobalHotKeys()
         syncAllBackgroundModules()
@@ -45,6 +103,9 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegat
         CommandPaletteCoordinator.shared.onOpenWorkspaceSection = { [weak self] section in
             self?.openMainWorkspace(section: section)
         }
+        WellnessCoordinator.shared.onMenuBarTitleChanged = { [weak self] badgeText in
+            self?.updateStatusItemBadge(badgeText)
+        }
         GitHubUpdateChecker.shared.checkOnLaunchIfEnabled()
 
         if !PrismSettings.shared.hasCompletedOnboarding {
@@ -53,7 +114,95 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegat
     }
 
     public func application(_ application: NSApplication, open urls: [URL]) {
-        AppFileRouter.routeOpen(urls: urls)
+        var fileURLs: [URL] = []
+        for url in urls {
+            if url.scheme?.lowercased() == "prism" {
+                handlePrismURL(url)
+            } else {
+                fileURLs.append(url)
+            }
+        }
+        if !fileURLs.isEmpty {
+            AppFileRouter.routeOpen(urls: fileURLs)
+        }
+    }
+
+    private func handlePrismURL(_ url: URL) {
+        guard let action = PrismURLRouter.parseAction(from: url) else { return }
+        switch action {
+        case .captureArea:
+            ScreenshotCoordinator.shared.startCapture(mode: .interactiveArea)
+        case .captureWindow:
+            ScreenshotCoordinator.shared.startCapture(mode: .interactiveWindow)
+        case .captureFullScreen:
+            ScreenshotCoordinator.shared.startCapture(mode: .fullScreen)
+        case .captureOCR:
+            ScreenshotCoordinator.shared.startCapture(mode: .interactiveOCR)
+        case .captureTranslate:
+            ScreenshotCoordinator.shared.startCapture(mode: .interactiveTranslate)
+        case .toggleRecorder:
+            ScreenRecorderEngine.shared.toggleRecording()
+        case .toggleClipboard:
+            ClipboardService.shared.toggleQuickPanel()
+        case .toggleMouseScroll:
+            if !PrismSettings.shared.isMouseScrollEnabled {
+                PrismSettings.shared.isMouseScrollEnabled = true
+                MouseScrollEngine.shared.isTemporarilyPaused = false
+            } else {
+                MouseScrollEngine.shared.isTemporarilyPaused.toggle()
+            }
+        case .triggerBreak:
+            WellnessCoordinator.shared.triggerBreakNow(kind: .micro)
+        case .togglePomodoro:
+            WellnessCoordinator.shared.toggleFocusPomodoro()
+        case .openWorkspace(let section):
+            openMainWorkspace(section: section)
+        }
+    }
+
+    // MARK: - Finder Right-Click NSServices Handlers
+
+    @objc public func extractWithPrism(
+        _ pboard: NSPasteboard,
+        userData: String?,
+        error: AutoreleasingUnsafeMutablePointer<NSString?>
+    ) {
+        guard let urls = pboard.readObjects(forClasses: [NSURL.self], options: nil) as? [URL], !urls.isEmpty else {
+            return
+        }
+        Task { @MainActor in
+            for url in urls {
+                if let extracted = try? await ArchiveEngine.extractSmartly(archiveURL: url) {
+                    NSWorkspace.shared.activateFileViewerSelecting([extracted])
+                } else {
+                    ArchiveCoordinator.shared.openBrowserWindow(archiveURL: url)
+                }
+            }
+        }
+    }
+
+    @objc public func compressWithPrism(
+        _ pboard: NSPasteboard,
+        userData: String?,
+        error: AutoreleasingUnsafeMutablePointer<NSString?>
+    ) {
+        guard let urls = pboard.readObjects(forClasses: [NSURL.self], options: nil) as? [URL], !urls.isEmpty else {
+            return
+        }
+        let parent = urls[0].deletingLastPathComponent()
+        let baseName = urls.count == 1 ? urls[0].deletingPathExtension().lastPathComponent : "Prism-Archive"
+        let outURL = parent.appendingPathComponent("\(baseName).zip")
+        let stripMeta = PrismSettings.shared.stripMacMetadataOnCompress
+        Task { @MainActor in
+            if (try? await ArchiveEngine.createCleanArchive(
+                sources: urls,
+                destinationURL: outURL,
+                format: .zip,
+                stripMacMetadata: stripMeta
+            )) != nil {
+                NSWorkspace.shared.activateFileViewerSelecting([outURL])
+            }
+        }
     }
 
     public func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
@@ -95,17 +244,30 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegat
     // MARK: - Menu Bar NSStatusItem + LiquidGlassPanel Popover
 
     private func setupStatusBarItem() {
-        let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
+        let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
         if let button = item.button {
             let img = NSImage(systemSymbolName: "prism.fill", accessibilityDescription: "Prism")
                 ?? NSImage(systemSymbolName: "sparkles", accessibilityDescription: "Prism")
             img?.isTemplate = true
             button.image = img
+            button.imagePosition = .imageLeading
+            button.font = .monospacedDigitSystemFont(ofSize: 12, weight: .medium)
             button.target = self
             button.action = #selector(handleStatusItemClick(_:))
             button.sendAction(on: [.leftMouseUp, .rightMouseUp])
         }
         self.statusItem = item
+    }
+
+    private func updateStatusItemBadge(_ badgeText: String?) {
+        guard let button = statusItem?.button else { return }
+        if let text = badgeText, !text.isEmpty {
+            button.title = " \(text)"
+            button.imagePosition = .imageLeading
+        } else {
+            button.title = ""
+            button.imagePosition = .imageOnly
+        }
     }
 
     @objc private func handleStatusItemClick(_ sender: Any?) {
@@ -128,6 +290,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegat
         menu.addItem(makeMenuItem("窗口吸附截图", action: #selector(menuCaptureWindow)))
         menu.addItem(makeMenuItem("全屏立即截图", action: #selector(menuCaptureFullScreen)))
         menu.addItem(makeMenuItem("框选离线 OCR 识字", action: #selector(menuCaptureOCR)))
+        menu.addItem(makeMenuItem("框选离线截图翻译", action: #selector(menuCaptureTranslate)))
         menu.addItem(.separator())
 
         menu.addItem(makeMenuItem("将剪贴板图片 / 文字贴图到桌面", action: #selector(menuPinClipboard)))
@@ -143,6 +306,13 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegat
 
         let recTitle = ScreenRecorderEngine.shared.isRecording ? "停止当前录屏" : "开始全屏高清录屏"
         menu.addItem(makeMenuItem(recTitle, action: #selector(menuToggleRecord)))
+        let scrollTitle: String = {
+            if !PrismSettings.shared.isMouseScrollEnabled { return "启用鼠标滚轮增强" }
+            return MouseScrollEngine.shared.isTemporarilyPaused ? "恢复鼠标滚轮增强" : "暂停鼠标滚轮增强"
+        }()
+        menu.addItem(makeMenuItem(scrollTitle, action: #selector(menuToggleMouseScroll)))
+        let pomoTitle = WellnessCoordinator.shared.isPomodoroActive ? "结束当前专注番茄钟" : "开启 25 分钟专注番茄钟"
+        menu.addItem(makeMenuItem(pomoTitle, action: #selector(menuTogglePomodoro)))
         menu.addItem(makeMenuItem("剪贴板历史中心", action: #selector(menuOpenClipboard)))
         menu.addItem(makeMenuItem("全局命令面板 (⌘⇧P)", action: #selector(menuCommandPalette)))
         menu.addItem(.separator())
@@ -168,11 +338,21 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegat
     @objc private func menuCaptureWindow() { ScreenshotCoordinator.shared.startCapture(mode: .interactiveWindow) }
     @objc private func menuCaptureFullScreen() { ScreenshotCoordinator.shared.startCapture(mode: .fullScreen) }
     @objc private func menuCaptureOCR() { ScreenshotCoordinator.shared.startCapture(mode: .interactiveOCR) }
+    @objc private func menuCaptureTranslate() { ScreenshotCoordinator.shared.startCapture(mode: .interactiveTranslate) }
     @objc private func menuPinClipboard() { PinnedImageManager.shared.pinCurrentClipboardImage() }
     @objc private func menuRestoreLastPin() { PinnedImageManager.shared.restoreLastClosedPin() }
     @objc private func menuToggleAllPins() { PinnedImageManager.shared.toggleHideShowAll() }
     @objc private func menuCloseAllPins() { PinnedImageManager.shared.closeAll() }
     @objc private func menuToggleRecord() { ScreenRecorderEngine.shared.toggleRecording() }
+    @objc private func menuToggleMouseScroll() {
+        if !PrismSettings.shared.isMouseScrollEnabled {
+            PrismSettings.shared.isMouseScrollEnabled = true
+            MouseScrollEngine.shared.isTemporarilyPaused = false
+        } else {
+            MouseScrollEngine.shared.isTemporarilyPaused.toggle()
+        }
+    }
+    @objc private func menuTogglePomodoro() { WellnessCoordinator.shared.toggleFocusPomodoro() }
     @objc private func menuOpenClipboard() { ClipboardService.shared.toggleQuickPanel() }
     @objc private func menuCommandPalette() { CommandPaletteCoordinator.shared.toggle() }
     @objc private func menuOpenWorkspace() { openMainWorkspace(section: .wellness) }
@@ -188,7 +368,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegat
         guard let button = statusItem?.button,
               let btnWindow = button.window else { return }
         let btnRectInScreen = btnWindow.convertToScreen(button.convert(button.bounds, to: nil))
-        let panelSize = NSSize(width: 356, height: 520)
+        let panelSize = NSSize(width: 376, height: 552)
         let origin = CGPoint(
             x: btnRectInScreen.midX - panelSize.width / 2,
             y: btnRectInScreen.minY - panelSize.height - 8

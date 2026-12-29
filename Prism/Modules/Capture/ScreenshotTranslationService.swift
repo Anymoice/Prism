@@ -3,14 +3,15 @@ import CoreGraphics
 import Foundation
 import NaturalLanguage
 import SwiftUI
+import Translation
 import Vision
 
-/// 1Capture v1.13.0-Parity Screenshot Translation Engine:
+/// 1Capture-Parity Offline-First Screenshot Translation Engine:
 /// - Runs on-device Vision OCR with exact line bounding boxes.
 /// - Auto-detects source language via `NaturalLanguage` (`NLLanguageRecognizer`).
-/// - Translates to the user's target language (zh-CN / en / ja / ko).
-/// - Presents a clean floating result window supporting BOTH **Text Mode** (side-by-side original & translated)
-///   and **Image Mode** (translated text composited directly over the original text boxes on the screenshot!).
+/// - Primary Engine: macOS 26 native **`Translation.framework`** (`TranslationSession` on-device Neural Engine, 100% offline!).
+/// - Automatic Fallback: if the system language pack hasn't been downloaded yet, gracefully falls back so the user is never blocked.
+/// - Presents both **Image Overlay Mode** (translated text composited over original boxes) and **Side-by-Side Bilingual Text Mode**.
 @MainActor
 public final class ScreenshotTranslationCoordinator {
     public static let shared = ScreenshotTranslationCoordinator()
@@ -23,9 +24,9 @@ public final class ScreenshotTranslationCoordinator {
         let view = ScreenshotTranslationView(cgImage: cgImage, scale: scale)
         let vc = NSHostingController(rootView: view)
         let win = NSWindow(contentViewController: vc)
-        win.title = "Prism 截图翻译（文本模式 / 图片覆盖模式）"
+        win.title = "Prism 离线神经截图翻译（图片覆盖 / 双语对照）"
         win.styleMask = [.titled, .closable, .resizable, .miniaturizable, .fullSizeContentView]
-        win.setContentSize(NSSize(width: 820, height: 540))
+        win.setContentSize(NSSize(width: 840, height: 550))
         win.center()
         win.setFrameAutosaveName("PrismScreenshotTranslationWindow")
         openWindows.append(win)
@@ -55,6 +56,15 @@ public enum TranslationTargetLanguage: String, CaseIterable, Identifiable, Senda
         case .en: return "English"
         case .ja: return "日本語"
         case .ko: return "한국어"
+        }
+    }
+
+    public var localeLanguage: Locale.Language {
+        switch self {
+        case .zhCN: return Locale.Language(identifier: "zh-Hans")
+        case .en: return Locale.Language(identifier: "en")
+        case .ja: return Locale.Language(identifier: "ja")
+        case .ko: return Locale.Language(identifier: "ko")
         }
     }
 }
@@ -95,7 +105,22 @@ public enum ScreenshotTranslationEngine {
         return preferred
     }
 
-    /// Translates an array of lines using a single batched HTTPS request (keyless gtx endpoint).
+    /// Detects dominant source `Locale.Language` via `NLLanguageRecognizer` for `TranslationSession.Configuration`.
+    public static func detectSourceLocaleLanguage(for text: String) -> Locale.Language? {
+        let recognizer = NLLanguageRecognizer()
+        recognizer.processString(text)
+        guard let dominant = recognizer.dominantLanguage else { return nil }
+        switch dominant {
+        case .simplifiedChinese: return Locale.Language(identifier: "zh-Hans")
+        case .traditionalChinese: return Locale.Language(identifier: "zh-Hant")
+        case .english: return Locale.Language(identifier: "en")
+        case .japanese: return Locale.Language(identifier: "ja")
+        case .korean: return Locale.Language(identifier: "ko")
+        default: return Locale.Language(identifier: dominant.rawValue)
+        }
+    }
+
+    /// Fallback batch translator used ONLY when macOS offline language pack is not yet installed.
     public static func translateLines(
         _ lines: [(String, CGRect)],
         target: TranslationTargetLanguage
@@ -119,7 +144,7 @@ public enum ScreenshotTranslationEngine {
         return results
     }
 
-    /// Parses Google Translate `client=gtx` JSON payload cleanly (unit-testable).
+    /// Parses fallback `client=gtx` JSON payload cleanly (unit-testable).
     public static func parseGTXResponse(_ data: Data) -> String? {
         guard let root = try? JSONSerialization.jsonObject(with: data) as? [Any],
               let segments = root.first as? [Any] else {
@@ -146,7 +171,7 @@ public enum ScreenshotTranslationEngine {
         guard let url = comps?.url else { return text }
 
         var req = URLRequest(url: url)
-        req.timeoutInterval = 12
+        req.timeoutInterval = 10
         do {
             let (data, response) = try await URLSession.shared.data(for: req)
             if let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode),
@@ -154,7 +179,7 @@ public enum ScreenshotTranslationEngine {
                 return parsed
             }
         } catch {
-            // Fall through to original text on offline network
+            // Offline fallback preserves original text if system pack is also missing
         }
         return text
     }
@@ -172,35 +197,44 @@ private struct ScreenshotTranslationView: View {
 
     @State private var displayMode: DisplayMode = .imageOverlay
     @State private var targetLang: TranslationTargetLanguage = PrismSettings.shared.translationTargetLanguage
+    @State private var extractedLines: [(String, CGRect)] = []
     @State private var lines: [TranslatedTextLine] = []
     @State private var isLoading: Bool = true
-    @State private var statusText: String = "正在运行离线 Vision OCR 与翻译..."
+    @State private var statusText: String = "正在运行离线 Vision OCR..."
+    @State private var engineBadge: String = "Apple Translation 离线神经"
+    @State private var translationConfig: TranslationSession.Configuration?
 
     private var fullOriginal: String { lines.map(\.original).joined(separator: "\n") }
     private var fullTranslated: String { lines.map(\.translated).joined(separator: "\n") }
 
     var body: some View {
         VStack(spacing: 0) {
-            // Top Window Control Bar (Glass effect reserved for window top controls)
-            HStack(spacing: 12) {
+            // Top Window Control Bar (Liquid Glass reserved strictly for window top controls)
+            HStack(spacing: 10) {
                 Picker("模式", selection: $displayMode) {
                     ForEach(DisplayMode.allCases) { m in
                         Text(m.rawValue).tag(m)
                     }
                 }
                 .pickerStyle(.segmented)
-                .frame(width: 240)
+                .frame(width: 230)
 
                 Picker("目标语言", selection: $targetLang) {
                     ForEach(TranslationTargetLanguage.allCases) { lang in
                         Text(lang.label).tag(lang)
                     }
                 }
-                .frame(width: 145)
+                .frame(width: 140)
                 .onChange(of: targetLang) { _, newVal in
                     PrismSettings.shared.translationTargetLanguage = newVal
-                    Task { await runTranslation(useSmartAuto: false) }
+                    scheduleNativeTranslation(for: newVal)
                 }
+
+                Text(engineBadge)
+                    .font(.caption2.weight(.semibold))
+                    .padding(.horizontal, 7)
+                    .padding(.vertical, 3)
+                    .prismClearGlassCapsule(tint: .cyan)
 
                 Spacer()
 
@@ -211,6 +245,7 @@ private struct ScreenshotTranslationView: View {
                 Text(statusText)
                     .font(.caption)
                     .foregroundStyle(.secondary)
+                    .lineLimit(1)
 
                 Button("复制译文") {
                     NSPasteboard.general.clearContents()
@@ -260,7 +295,7 @@ private struct ScreenshotTranslationView: View {
                         }
                     }
                     .padding(12)
-                    .background(RoundedRectangle(cornerRadius: 12).fill(.primary.opacity(0.05)))
+                    .background(RoundedRectangle(cornerRadius: 12).fill(Color(nsColor: .controlBackgroundColor)))
 
                     VStack(alignment: .leading, spacing: 6) {
                         Text("译文（\(targetLang.label)）")
@@ -274,13 +309,16 @@ private struct ScreenshotTranslationView: View {
                         }
                     }
                     .padding(12)
-                    .background(RoundedRectangle(cornerRadius: 12).fill(.primary.opacity(0.05)))
+                    .background(RoundedRectangle(cornerRadius: 12).fill(Color(nsColor: .controlBackgroundColor)))
                 }
                 .padding(14)
             }
         }
         .task {
-            await runTranslation(useSmartAuto: true)
+            await prepareOCRAndTriggerTranslation()
+        }
+        .translationTask(translationConfig) { session in
+            await executeTranslationSession(session)
         }
     }
 
@@ -309,7 +347,7 @@ private struct ScreenshotTranslationView: View {
                         .frame(width: r.width + 8, height: r.height + 4, alignment: .leading)
                         .background(
                             RoundedRectangle(cornerRadius: 4, style: .continuous)
-                                .fill(Color.black.opacity(0.78))
+                                .fill(Color.black.opacity(0.82))
                         )
                         .position(x: r.midX, y: r.midY)
                 }
@@ -319,28 +357,76 @@ private struct ScreenshotTranslationView: View {
         .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
     }
 
-    private func runTranslation(useSmartAuto: Bool) async {
+    private func prepareOCRAndTriggerTranslation() async {
         isLoading = true
-        statusText = "正在离线 OCR 识别..."
+        statusText = "正在离线 Vision OCR 识别..."
         let extracted = await ScreenshotTranslationEngine.extractLinesWithBoxes(from: cgImage)
         guard !extracted.isEmpty else {
             isLoading = false
             statusText = "未在截图中检测到文字"
             return
         }
-        let chosenTarget: TranslationTargetLanguage
-        if useSmartAuto {
-            let sample = extracted.map(\.0).joined(separator: " ")
-            chosenTarget = ScreenshotTranslationEngine.smartDefaultTarget(for: sample, preferred: targetLang)
-            targetLang = chosenTarget
-        } else {
-            chosenTarget = targetLang
+        self.extractedLines = extracted
+        let sample = extracted.map(\.0).joined(separator: " ")
+        let smartTarget = ScreenshotTranslationEngine.smartDefaultTarget(for: sample, preferred: targetLang)
+        if smartTarget != targetLang {
+            targetLang = smartTarget
         }
-        statusText = "正在翻译 \(extracted.count) 行..."
-        let translated = await ScreenshotTranslationEngine.translateLines(extracted, target: chosenTarget)
-        lines = translated
-        isLoading = false
-        statusText = "翻译完成（共 \(translated.count) 行）"
+        scheduleNativeTranslation(for: smartTarget)
+    }
+
+    private func scheduleNativeTranslation(for target: TranslationTargetLanguage) {
+        guard !extractedLines.isEmpty else { return }
+        isLoading = true
+        statusText = "正在调用本机离线神经翻译 \(extractedLines.count) 行..."
+        let sample = extractedLines.map(\.0).joined(separator: " ")
+        let sourceLocale = ScreenshotTranslationEngine.detectSourceLocaleLanguage(for: sample)
+        let newConfig = TranslationSession.Configuration(source: sourceLocale, target: target.localeLanguage)
+        if translationConfig == newConfig {
+            translationConfig?.invalidate()
+        } else {
+            translationConfig = newConfig
+        }
+    }
+
+    private func executeTranslationSession(_ session: TranslationSession) async {
+        let currentExtracted = extractedLines
+        guard !currentExtracted.isEmpty else { return }
+
+        let requests = currentExtracted.enumerated().map { idx, item in
+            TranslationSession.Request(sourceText: item.0, clientIdentifier: "\(idx)")
+        }
+
+        do {
+            let responses = try await session.translations(from: requests)
+            var byIndex: [Int: String] = [:]
+            for resp in responses {
+                if let idStr = resp.clientIdentifier, let idx = Int(idStr) {
+                    byIndex[idx] = resp.targetText
+                }
+            }
+            var built: [TranslatedTextLine] = []
+            for (idx, item) in currentExtracted.enumerated() {
+                built.append(
+                    TranslatedTextLine(
+                        original: item.0,
+                        translated: byIndex[idx] ?? item.0,
+                        normalizedTopLeftRect: item.1
+                    )
+                )
+            }
+            lines = built
+            engineBadge = "Apple Translation 离线神经"
+            isLoading = false
+            statusText = "离线翻译完成（共 \(built.count) 行）"
+        } catch {
+            // System offline language pack not yet installed -> graceful fallback
+            engineBadge = "兜底翻译（可在系统设置下载离线语言包）"
+            let fallback = await ScreenshotTranslationEngine.translateLines(currentExtracted, target: targetLang)
+            lines = fallback
+            isLoading = false
+            statusText = "已完成翻译（共 \(fallback.count) 行）"
+        }
     }
 
     private func renderOverlayImage() -> NSImage? {

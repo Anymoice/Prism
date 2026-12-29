@@ -27,6 +27,7 @@ public final class ScreenshotCoordinator {
         case interactiveArea
         case interactiveWindow
         case interactiveOCR
+        case interactiveTranslate
         case lastArea
         case fullScreen
     }
@@ -39,6 +40,10 @@ public final class ScreenshotCoordinator {
     private var dismissTask: Task<Void, Never>?
 
     private init() {}
+
+    public func presentStitchStudioFromFilePicker() {
+        MultiImageStitchCoordinator.shared.presentFromFilePicker()
+    }
 
     public func startCapture(mode: CaptureMode, delaySeconds: Int = 0) {
         guard PrismSettings.shared.isCaptureEnabled else { return }
@@ -59,45 +64,47 @@ public final class ScreenshotCoordinator {
         do {
             let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
             let mouseLoc = NSEvent.mouseLocation
-            let activeScreen = NSScreen.screens.first(where: { $0.frame.contains(mouseLoc) }) ?? NSScreen.main ?? NSScreen.screens.first
-            guard let targetScreen = activeScreen,
-                  let scDisplay = matchSCDisplay(for: targetScreen, in: content.displays) else {
-                return
+            let allScreens = NSScreen.screens
+            let primaryTarget = allScreens.first(where: { $0.frame.contains(mouseLoc) }) ?? NSScreen.main ?? allScreens.first
+            guard let targetScreen = primaryTarget else { return }
+
+            let cleanDesktop = PrismSettings.shared.captureCleanDesktopMode
+            let selfBundle = Bundle.main.bundleIdentifier
+            let excluded = content.windows.filter { win in
+                if win.owningApplication?.bundleIdentifier == selfBundle {
+                    return true
+                }
+                if cleanDesktop,
+                   win.owningApplication?.bundleIdentifier == "com.apple.finder",
+                   (win.title == "Desktop" || win.windowLayer != 0) {
+                    return true
+                }
+                return false
             }
 
-            let excluded = content.windows.filter {
-                $0.owningApplication?.bundleIdentifier == Bundle.main.bundleIdentifier
-            }
-            let filter = SCContentFilter(display: scDisplay, excludingWindows: excluded)
-            let scale = targetScreen.backingScaleFactor
-            let config = SCStreamConfiguration()
-            config.width = Int(CGFloat(scDisplay.width) * scale)
-            config.height = Int(CGFloat(scDisplay.height) * scale)
-            config.showsCursor = false
-            config.capturesAudio = false
+            if mode == .fullScreen || mode == .lastArea {
+                guard let scDisplay = matchSCDisplay(for: targetScreen, in: content.displays) else { return }
+                let scale = targetScreen.backingScaleFactor
+                let fullCGImage = try await captureFrozenDisplay(scDisplay, scale: scale, excluded: excluded)
 
-            let fullCGImage = try await SCScreenshotManager.captureImage(
-                contentFilter: filter,
-                configuration: config
-            )
-
-            if mode == .fullScreen {
-                playShutterSound()
-                deliverCapturedImage(fullCGImage, scale: scale, toast: "全屏截图已复制")
-                return
-            }
-
-            if mode == .lastArea, let lastRect = lastCapturedRect {
-                let pixelRect = CGRect(
-                    x: lastRect.origin.x * scale,
-                    y: lastRect.origin.y * scale,
-                    width: lastRect.width * scale,
-                    height: lastRect.height * scale
-                ).integral
-                if let cropped = fullCGImage.cropping(to: pixelRect) {
+                if mode == .fullScreen {
                     playShutterSound()
-                    deliverCapturedImage(cropped, scale: scale, toast: "已重截上次选区")
+                    deliverCapturedImage(fullCGImage, scale: scale, toast: "全屏截图已复制")
                     return
+                }
+
+                if mode == .lastArea, let lastRect = lastCapturedRect {
+                    let pixelRect = CGRect(
+                        x: lastRect.origin.x * scale,
+                        y: lastRect.origin.y * scale,
+                        width: lastRect.width * scale,
+                        height: lastRect.height * scale
+                    ).integral
+                    if let cropped = fullCGImage.cropping(to: pixelRect) {
+                        playShutterSound()
+                        deliverCapturedImage(cropped, scale: scale, toast: "已重截上次选区")
+                        return
+                    }
                 }
             }
 
@@ -105,24 +112,49 @@ public final class ScreenshotCoordinator {
                 guard win.isOnScreen,
                       win.frame.width > 40,
                       win.frame.height > 40,
-                      win.owningApplication?.bundleIdentifier != Bundle.main.bundleIdentifier else {
+                      win.owningApplication?.bundleIdentifier != selfBundle else {
                     return nil
                 }
                 return win.frame
             }
 
-            presentInteractiveSelector(
-                snapshot: fullCGImage,
-                screen: targetScreen,
+            // Multi-display simultaneous frozen capture across EVERY connected NSScreen (< 200ms)
+            var screenSnapshots: [(NSScreen, CGImage)] = []
+            for screen in allScreens {
+                guard let scDisplay = matchSCDisplay(for: screen, in: content.displays) else { continue }
+                if let snap = try? await captureFrozenDisplay(scDisplay, scale: screen.backingScaleFactor, excluded: excluded) {
+                    screenSnapshots.append((screen, snap))
+                }
+            }
+
+            guard !screenSnapshots.isEmpty else { return }
+            presentInteractiveSelectors(
+                screenSnapshots: screenSnapshots,
+                focusScreen: targetScreen,
                 windowFrames: windowFrames,
                 preferWindowSnap: mode == .interactiveWindow,
                 directOCR: mode == .interactiveOCR,
+                directTranslate: mode == .interactiveTranslate,
                 initialSelection: (mode == .lastArea) ? lastCapturedRect : nil
             )
         } catch {
             if hadShelfVisible { shelfPanel?.orderFrontRegardless() }
             PermissionsCenter.shared.presentScreenCaptureTroubleshooter(error: error)
         }
+    }
+
+    private func captureFrozenDisplay(
+        _ scDisplay: SCDisplay,
+        scale: CGFloat,
+        excluded: [SCWindow]
+    ) async throws -> CGImage {
+        let filter = SCContentFilter(display: scDisplay, excludingWindows: excluded)
+        let config = SCStreamConfiguration()
+        config.width = Int(CGFloat(scDisplay.width) * scale)
+        config.height = Int(CGFloat(scDisplay.height) * scale)
+        config.showsCursor = false
+        config.capturesAudio = false
+        return try await SCScreenshotManager.captureImage(contentFilter: filter, configuration: config)
     }
 
     private func matchSCDisplay(for screen: NSScreen, in displays: [SCDisplay]) -> SCDisplay? {
@@ -134,36 +166,52 @@ public final class ScreenshotCoordinator {
         return displays.first
     }
 
-    private func presentInteractiveSelector(
-        snapshot: CGImage,
-        screen: NSScreen,
+    private func presentInteractiveSelectors(
+        screenSnapshots: [(NSScreen, CGImage)],
+        focusScreen: NSScreen,
         windowFrames: [CGRect],
         preferWindowSnap: Bool,
         directOCR: Bool,
+        directTranslate: Bool,
         initialSelection: CGRect?
     ) {
         closeOverlays()
 
-        let window = UnifiedCaptureOverlayWindow(
-            screen: screen,
-            snapshot: snapshot,
-            windowFrames: windowFrames,
-            preferWindowSnap: preferWindowSnap,
-            directOCR: directOCR,
-            initialSelection: initialSelection,
-            lastCapturedRect: lastCapturedRect,
-            onAction: { [weak self] outcome in
-                switch outcome {
-                case .copyAndRetain(let cg):
-                    self?.copyOnlyImage(cg, scale: screen.backingScaleFactor)
-                default:
-                    self?.closeOverlays()
-                    self?.handleOverlayOutcome(outcome, screen: screen)
+        var focusWindow: UnifiedCaptureOverlayWindow?
+        for (screen, snapshot) in screenSnapshots {
+            let isFocus = (screen == focusScreen)
+            let window = UnifiedCaptureOverlayWindow(
+                screen: screen,
+                snapshot: snapshot,
+                windowFrames: windowFrames,
+                preferWindowSnap: preferWindowSnap,
+                directOCR: directOCR,
+                directTranslate: directTranslate,
+                initialSelection: isFocus ? initialSelection : nil,
+                lastCapturedRect: isFocus ? lastCapturedRect : nil,
+                onAction: { [weak self] outcome in
+                    switch outcome {
+                    case .copyAndRetain(let cg):
+                        self?.copyOnlyImage(cg, scale: screen.backingScaleFactor)
+                    default:
+                        self?.closeOverlays()
+                        self?.handleOverlayOutcome(outcome, screen: screen)
+                    }
                 }
+            )
+            overlayWindows.append(window)
+            if isFocus {
+                focusWindow = window
+            } else {
+                window.orderFrontRegardless()
             }
-        )
-        overlayWindows.append(window)
-        window.makeKeyAndOrderFront(nil)
+        }
+
+        if let focusWindow {
+            focusWindow.makeKeyAndOrderFront(nil)
+        } else {
+            overlayWindows.first?.makeKeyAndOrderFront(nil)
+        }
         NSApp.activate(ignoringOtherApps: true)
     }
 
@@ -378,6 +426,13 @@ private enum CaptureOverlayOutcome {
     case share(CGImage, CGRect?)
 }
 
+private enum CaptureColorFormat: String, CaseIterable {
+    case hex = "HEX"
+    case rgb = "RGB"
+    case swiftUI = "SwiftUI"
+    case hsl = "HSL"
+}
+
 /// Shared observable controller bridging keyboard events + native right-click NSMenu inside `UnifiedCaptureOverlayWindow`.
 @MainActor
 @Observable
@@ -388,6 +443,7 @@ private final class CaptureOverlayController {
     let windowFrames: [CGRect]
     let preferWindowSnap: Bool
     let directOCR: Bool
+    let directTranslate: Bool
     let lastCapturedRect: CGRect?
     let onOutcome: (CaptureOverlayOutcome) -> Void
 
@@ -397,6 +453,12 @@ private final class CaptureOverlayController {
     var lockedSelection: CGRect?
     var sampledHex: String = "#FFFFFF"
     var sampledRGB: String = "255, 255, 255"
+    var sampledR: UInt8 = 255
+    var sampledG: UInt8 = 255
+    var sampledB: UInt8 = 255
+    var sampledPixelX: Int = 0
+    var sampledPixelY: Int = 0
+    var colorFormat: CaptureColorFormat = .hex
     var magnifierCrop: CGImage?
     var aspectPreset: CaptureAspectRatioPreset = .free
     var showShortcutTips: Bool = true
@@ -420,6 +482,36 @@ private final class CaptureOverlayController {
     var isRedacting: Bool = false
     var statusHint: String?
 
+    var sampledFormattedColor: String {
+        switch colorFormat {
+        case .hex:
+            return sampledHex
+        case .rgb:
+            return "rgb(\(sampledR), \(sampledG), \(sampledB))"
+        case .swiftUI:
+            let rf = String(format: "%.2f", Double(sampledR) / 255.0)
+            let gf = String(format: "%.2f", Double(sampledG) / 255.0)
+            let bf = String(format: "%.2f", Double(sampledB) / 255.0)
+            return "Color(red: \(rf), green: \(gf), blue: \(bf))"
+        case .hsl:
+            let ns = NSColor(srgbRed: CGFloat(sampledR) / 255.0, green: CGFloat(sampledG) / 255.0, blue: CGFloat(sampledB) / 255.0, alpha: 1.0)
+            let h = Int(round(ns.hueComponent * 360))
+            let s = Int(round(ns.saturationComponent * 100))
+            let b = Int(round(ns.brightnessComponent * 100))
+            return "hsb(\(h)°, \(s)%, \(b)%)"
+        }
+    }
+
+    func cycleColorFormat() {
+        let all = CaptureColorFormat.allCases
+        if let idx = all.firstIndex(of: colorFormat) {
+            colorFormat = all[(idx + 1) % all.count]
+        }
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(sampledFormattedColor, forType: .string)
+        statusHint = "已复制 \(sampledFormattedColor)"
+    }
+
     init(
         snapshot: CGImage,
         screenFrame: CGRect,
@@ -427,6 +519,7 @@ private final class CaptureOverlayController {
         windowFrames: [CGRect],
         preferWindowSnap: Bool,
         directOCR: Bool,
+        directTranslate: Bool,
         initialSelection: CGRect?,
         lastCapturedRect: CGRect?,
         onOutcome: @escaping (CaptureOverlayOutcome) -> Void
@@ -437,6 +530,7 @@ private final class CaptureOverlayController {
         self.windowFrames = windowFrames
         self.preferWindowSnap = preferWindowSnap
         self.directOCR = directOCR
+        self.directTranslate = directTranslate
         self.lockedSelection = initialSelection
         self.lastCapturedRect = lastCapturedRect
         self.onOutcome = onOutcome
@@ -640,6 +734,7 @@ private final class UnifiedCaptureOverlayWindow: NSWindow {
         windowFrames: [CGRect],
         preferWindowSnap: Bool,
         directOCR: Bool,
+        directTranslate: Bool,
         initialSelection: CGRect?,
         lastCapturedRect: CGRect?,
         onAction: @escaping (CaptureOverlayOutcome) -> Void
@@ -651,6 +746,7 @@ private final class UnifiedCaptureOverlayWindow: NSWindow {
             windowFrames: windowFrames,
             preferWindowSnap: preferWindowSnap,
             directOCR: directOCR,
+            directTranslate: directTranslate,
             initialSelection: initialSelection,
             lastCapturedRect: lastCapturedRect,
             onOutcome: onAction
@@ -693,6 +789,7 @@ private final class UnifiedCaptureOverlayWindow: NSWindow {
             let saveSub = NSMenu()
             saveSub.addItem(makeItem("保存为 PNG (⌘S)", action: #selector(ctxSavePNG)))
             saveSub.addItem(makeItem("保存为 JPEG", action: #selector(ctxSaveJPEG)))
+            saveSub.addItem(makeItem("保存为 HEIC", action: #selector(ctxSaveHEIC)))
             saveSub.addItem(makeItem("保存为 WebP", action: #selector(ctxSaveWebP)))
             let saveItem = NSMenuItem(title: "保存截图...", action: nil, keyEquivalent: "")
             saveItem.submenu = saveSub
@@ -703,7 +800,7 @@ private final class UnifiedCaptureOverlayWindow: NSWindow {
             menu.addItem(.separator())
 
             menu.addItem(makeItem("离线 OCR 识字 / 二维码", action: #selector(ctxOCR)))
-            menu.addItem(makeItem("截图翻译（文本 / 图片覆盖模式）", action: #selector(ctxTranslate)))
+            menu.addItem(makeItem("截图翻译（离线神经 / 图片覆盖）", action: #selector(ctxTranslate)))
             menu.addItem(makeItem("Vision 一键抠图（去背景）", action: #selector(ctxRemoveBG)))
             menu.addItem(makeItem("敏感信息一键自动打码", action: #selector(ctxAutoRedact)))
             menu.addItem(makeItem("进入完整美化与水印工作台...", action: #selector(ctxOpenStudio)))
@@ -747,7 +844,7 @@ private final class UnifiedCaptureOverlayWindow: NSWindow {
         if controller.lastCapturedRect != nil {
             menu.addItem(makeItem("恢复上一次截图选区", action: #selector(ctxLastArea)))
         }
-        menu.addItem(makeItem("复制当前像素色值 \(controller.sampledHex)", action: #selector(ctxCopyHex)))
+        menu.addItem(makeItem("复制当前像素色值 \(controller.sampledFormattedColor) (按C切换格式)", action: #selector(ctxCopyHex)))
         menu.addItem(makeItem(controller.showShortcutTips ? "隐藏左下角快捷键提示" : "显示左下角快捷键提示", action: #selector(ctxToggleTips)))
         menu.addItem(.separator())
         menu.addItem(makeItem("取消截图 (Esc)", action: #selector(ctxCancel)))
@@ -765,6 +862,7 @@ private final class UnifiedCaptureOverlayWindow: NSWindow {
     @objc private func ctxCopyRetain() { controller.copyAndRetain() }
     @objc private func ctxSavePNG() { controller.commitSave(format: .png) }
     @objc private func ctxSaveJPEG() { controller.commitSave(format: .jpeg) }
+    @objc private func ctxSaveHEIC() { controller.commitSave(format: .heic) }
     @objc private func ctxSaveWebP() { controller.commitSave(format: .webp) }
     @objc private func ctxPin() { controller.commitPin() }
     @objc private func ctxShare() { controller.commitShare() }
@@ -785,8 +883,8 @@ private final class UnifiedCaptureOverlayWindow: NSWindow {
     @objc private func ctxLastArea() { controller.restoreLastSelection() }
     @objc private func ctxCopyHex() {
         NSPasteboard.general.clearContents()
-        NSPasteboard.general.setString(controller.sampledHex, forType: .string)
-        controller.statusHint = "已复制色值 \(controller.sampledHex)"
+        NSPasteboard.general.setString(controller.sampledFormattedColor, forType: .string)
+        controller.statusHint = "已复制色值 \(controller.sampledFormattedColor)"
     }
     @objc private func ctxToggleTips() { controller.showShortcutTips.toggle() }
     @objc private func ctxCancel() { controller.onOutcome(.cancelled) }
@@ -797,7 +895,7 @@ private final class UnifiedCaptureOverlayWindow: NSWindow {
         }
     }
 
-    /// 1Capture Full Keyboard Shortcuts: Esc, Return, ⌘S, ⌘C, ⌘Z/⌘⇧Z, Delete, Arrow/Shift/Option nudge, F=FullScreen, single-key tools!
+    /// 1Capture Full Keyboard Shortcuts: Esc, Return, ⌘S, ⌘C, ⌘Z/⌘⇧Z, Delete, Arrow/Shift/Option nudge, F=FullScreen, C=Color Format, single-key tools!
     override func keyDown(with event: NSEvent) {
         // Don't hijack keystrokes if a TextField inside the toolbar has first responder focus
         if firstResponder is NSTextView {
@@ -849,6 +947,7 @@ private final class UnifiedCaptureOverlayWindow: NSWindow {
         // Single-key 1Capture tool & mode shortcuts (no modifiers)
         if flags.isEmpty {
             switch chars {
+            case "c": controller.cycleColorFormat(); return
             case "f": controller.selectFullScreen(); return
             case "v": controller.activeTool = .select; return
             case "r": controller.activeTool = .rectangle; return
@@ -1050,7 +1149,7 @@ private struct UnifiedCaptureOverlayView: View {
                         Text("\(Int(rect.width)) × \(Int(rect.height))")
                             .font(.system(size: 11.5, weight: .semibold, design: .monospaced))
                             .foregroundStyle(.white)
-                        Text("·  \(controller.sampledHex)")
+                        Text("·  \(controller.sampledFormattedColor)")
                             .font(.system(size: 11, design: .monospaced))
                             .foregroundStyle(.white.opacity(0.68))
                         if controller.aspectPreset != .free {
@@ -1080,10 +1179,7 @@ private struct UnifiedCaptureOverlayView: View {
                     // 1Capture Exact Flat-Dark Crisp Attached Toolbars (No Glass on Capture Buttons)
                     if controller.lockedSelection != nil {
                         attachedOneCaptureToolbar(for: rect, canvasSize: geo.size)
-                            .position(
-                                x: min(max(rect.midX, 450), geo.size.width - 450),
-                                y: min(rect.maxY + 72, geo.size.height - 76)
-                            )
+                            .position(smartToolbarPosition(for: rect, canvasSize: geo.size))
                     }
                 }
 
@@ -1270,7 +1366,9 @@ private struct UnifiedCaptureOverlayView: View {
             return
         }
 
-        if controller.directOCR, let cropped = controller.cropSnapshot(rect: rect) {
+        if controller.directTranslate, let cropped = controller.cropSnapshot(rect: rect) {
+            controller.onOutcome(.translate(cropped, rect))
+        } else if controller.directOCR, let cropped = controller.cropSnapshot(rect: rect) {
             controller.onOutcome(.ocr(cropped, rect))
         } else {
             controller.lockedSelection = rect
@@ -1557,13 +1655,17 @@ private struct UnifiedCaptureOverlayView: View {
         HStack(spacing: 10) {
             Label("拖拽框选 / 单击吸附窗口 / 右键完整菜单", systemImage: "viewfinder")
 
-            Button("色值 \(controller.sampledHex)") {
-                NSPasteboard.general.clearContents()
-                NSPasteboard.general.setString(controller.sampledHex, forType: .string)
-                controller.statusHint = "已复制 \(controller.sampledHex)"
+            Button("色值 \(controller.sampledFormattedColor) (C)") {
+                controller.cycleColorFormat()
             }
             .buttonStyle(.glass)
             .controlSize(.small)
+
+            if PrismSettings.shared.captureCleanDesktopMode {
+                Text("纯净桌面底")
+                    .font(.caption2.weight(.semibold))
+                    .foregroundStyle(.cyan)
+            }
 
             if controller.lastCapturedRect != nil {
                 Button("上次选区") {
@@ -1593,9 +1695,9 @@ private struct UnifiedCaptureOverlayView: View {
 
     private var bottomLeftShortcutGuide: some View {
         VStack(alignment: .leading, spacing: 3) {
-            Text("右键画布打开完整菜单 · F 全屏 · ↩ 复制完成 · ⌘C 复制保留")
+            Text("右键画布完整菜单 · C 切换复制色值格式 · F 全屏 · ↩ 复制完成 · ⌘C 复制保留")
             Text("方向键 1px 微调 · Shift+方向键 10px · ⌥+方向键 调尺寸 · ⌥+拖 复制标注")
-            Text("快捷键：V 选择 · R 矩形 · E 椭圆 · A 箭头 · L 直线 · P 画笔 · H 荧光 · T 文字 · B 批注 · N 序号 · M 马赛克 · U 标尺")
+            Text("工具：V 选择 · R 矩形 · E 椭圆 · A 箭头 · L 直线 · P 画笔 · H 荧光 · T 文字 · B 批注 · N 序号 · M 马赛克 · U 标尺")
         }
         .font(.system(size: 10, design: .monospaced))
         .foregroundStyle(.white.opacity(0.88))
@@ -1627,11 +1729,12 @@ private struct UnifiedCaptureOverlayView: View {
             )
 
             VStack(spacing: 1) {
-                Text(controller.sampledHex)
-                    .font(.system(size: 11, weight: .bold, design: .monospaced))
+                Text(controller.sampledFormattedColor)
+                    .font(.system(size: 10.5, weight: .bold, design: .monospaced))
                     .foregroundStyle(.white)
-                Text("RGB \(controller.sampledRGB)")
-                    .font(.system(size: 9.5, design: .monospaced))
+                    .lineLimit(1)
+                Text("XY (\(controller.sampledPixelX), \(controller.sampledPixelY)) · 按C切换")
+                    .font(.system(size: 9, design: .monospaced))
                     .foregroundStyle(.white.opacity(0.68))
             }
         }
@@ -1639,7 +1742,27 @@ private struct UnifiedCaptureOverlayView: View {
         .oneCaptureBarSurface(cornerRadius: 12)
     }
 
-    // MARK: - Geometry Helpers
+    // MARK: - Smart Toolbar Edge-Flip & Geometry Helpers
+
+    /// Prevents the 1Capture two-tier toolbar from overflowing screen bottom or occluding active edges:
+    /// 1. Default: docked below selection (`rect.maxY + 68`).
+    /// 2. Near bottom edge (`rect.maxY + 132 > canvasSize.height`): flips cleanly ABOVE selection (`rect.minY - 68`).
+    /// 3. Fullscreen / tall selection where top also has < 132pt clearance: docks inside bottom-right of selection (`rect.maxY - 68`).
+    private func smartToolbarPosition(for rect: CGRect, canvasSize: CGSize) -> CGPoint {
+        let clampedX = min(max(rect.midX, 450), max(canvasSize.width - 450, 450))
+        let toolbarHalfH: CGFloat = 68
+        let clearanceNeeded: CGFloat = 134
+
+        let resolvedY: CGFloat
+        if rect.maxY + clearanceNeeded <= canvasSize.height {
+            resolvedY = rect.maxY + toolbarHalfH
+        } else if rect.minY - clearanceNeeded >= 52 {
+            resolvedY = rect.minY - toolbarHalfH
+        } else {
+            resolvedY = min(max(rect.maxY - toolbarHalfH, 86), canvasSize.height - 74)
+        }
+        return CGPoint(x: clampedX, y: resolvedY)
+    }
 
     private func handlePosition(_ handle: SelectionResizeHandle, in r: CGRect) -> CGPoint {
         switch handle {
@@ -1716,6 +1839,8 @@ private struct UnifiedCaptureOverlayView: View {
         let snap = controller.snapshot
         let px = Int(min(max(point.x * controller.scaleFactor, 0), CGFloat(snap.width - 1)))
         let py = Int(min(max(point.y * controller.scaleFactor, 0), CGFloat(snap.height - 1)))
+        controller.sampledPixelX = px
+        controller.sampledPixelY = py
 
         let patchRadius = 11
         let patchRect = CGRect(
@@ -1738,169 +1863,11 @@ private struct UnifiedCaptureOverlayView: View {
             bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
         ) {
             ctx.draw(singlePixel, in: CGRect(x: 0, y: 0, width: 1, height: 1))
+            controller.sampledR = rgba[0]
+            controller.sampledG = rgba[1]
+            controller.sampledB = rgba[2]
             controller.sampledHex = String(format: "#%02X%02X%02X", rgba[0], rgba[1], rgba[2])
             controller.sampledRGB = "\(rgba[0]), \(rgba[1]), \(rgba[2])"
         }
-    }
-}
-
-// MARK: - 1Capture-Style Multi-Card Drag & Drop Shelf with Full Right-Click Context Menu
-
-private struct DragDropShelfView: View {
-    private let coordinator = ScreenshotCoordinator.shared
-    let onSave: (ShelfCaptureItem, CaptureExportFormat) -> Void
-    let onDismiss: () -> Void
-
-    @State private var activeIndex: Int = 0
-
-    private var currentItem: ShelfCaptureItem? {
-        guard !coordinator.shelfItems.isEmpty else { return nil }
-        let clamped = min(max(activeIndex, 0), coordinator.shelfItems.count - 1)
-        return coordinator.shelfItems[clamped]
-    }
-
-    var body: some View {
-        VStack(spacing: 10) {
-            if let item = currentItem {
-                let nsImage = NSImage(
-                    cgImage: item.cgImage,
-                    size: NSSize(width: item.cgImage.width, height: item.cgImage.height)
-                )
-
-                HStack(spacing: 6) {
-                    Label(item.toastNote ?? "拖入 AI 工具 / 聊天窗 · 右键更多操作", systemImage: "hand.draw.fill")
-                        .font(.caption.weight(.semibold))
-                        .foregroundStyle(.cyan)
-                        .lineLimit(1)
-                    Spacer()
-
-                    if coordinator.shelfItems.count > 1 {
-                        Button {
-                            activeIndex = max(activeIndex - 1, 0)
-                        } label: {
-                            Image(systemName: "chevron.left").font(.caption2)
-                        }
-                        .buttonStyle(.plain)
-
-                        Text("\(min(activeIndex, coordinator.shelfItems.count - 1) + 1)/\(coordinator.shelfItems.count)")
-                            .font(.caption2.monospacedDigit())
-                            .foregroundStyle(.secondary)
-
-                        Button {
-                            activeIndex = min(activeIndex + 1, coordinator.shelfItems.count - 1)
-                        } label: {
-                            Image(systemName: "chevron.right").font(.caption2)
-                        }
-                        .buttonStyle(.plain)
-                    }
-
-                    Button {
-                        coordinator.removeShelfItem(item.id)
-                    } label: {
-                        Image(systemName: "trash")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                    }
-                    .buttonStyle(.plain)
-                    .help("删除此张截图")
-
-                    Button(action: onDismiss) {
-                        Image(systemName: "xmark.circle.fill")
-                            .foregroundStyle(.secondary)
-                    }
-                    .buttonStyle(.plain)
-                }
-
-                Image(nsImage: nsImage)
-                    .resizable()
-                    .aspectRatio(contentMode: .fit)
-                    .frame(maxHeight: 140)
-                    .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
-                    .onTapGesture(count: 2) {
-                        AnnotationEditorCoordinator.shared.openEditor(for: item.cgImage)
-                    }
-                    .draggable(item.tempFileURL)
-                    .contextMenu {
-                        Button("复制图片") {
-                            NSPasteboard.general.clearContents()
-                            NSPasteboard.general.writeObjects([nsImage])
-                        }
-                        Menu("保存图片...") {
-                            Button("保存为 PNG") { onSave(item, .png) }
-                            Button("保存为 JPEG") { onSave(item, .jpeg) }
-                            Button("保存为 WebP") { onSave(item, .webp) }
-                        }
-                        Button("在访达中显示临时文件") {
-                            NSWorkspace.shared.activateFileViewerSelecting([item.tempFileURL])
-                        }
-                        Divider()
-                        Button("置顶贴图到桌面") {
-                            PinnedImageManager.shared.pin(image: nsImage)
-                        }
-                        Button("进入标注与美化工作台") {
-                            AnnotationEditorCoordinator.shared.openEditor(for: item.cgImage)
-                        }
-                        Button("离线 OCR 识字 / 二维码") {
-                            Task { @MainActor in
-                                if let res = try? await VisionOCRService.recognizeTextAndCodes(from: item.cgImage),
-                                   !res.fullText.isEmpty {
-                                    NSPasteboard.general.clearContents()
-                                    NSPasteboard.general.setString(res.fullText, forType: .string)
-                                }
-                            }
-                        }
-                        Button("截图翻译（文本 / 图片覆盖模式）") {
-                            ScreenshotTranslationCoordinator.shared.translateAndPresent(cgImage: item.cgImage)
-                        }
-                        Button("Vision 一键抠图（去背景）") {
-                            Task { @MainActor in
-                                if let cutout = try? await CaptureImageProcessor.removeBackground(from: item.cgImage) {
-                                    coordinator.deliverCapturedImage(cutout, toast: "抠图已复制")
-                                }
-                            }
-                        }
-                        Button("用 Prism HDR 看图器打开") {
-                            ImageViewerCoordinator.shared.openImage(at: item.tempFileURL)
-                        }
-                        Divider()
-                        Button("删除此张截图") {
-                            coordinator.removeShelfItem(item.id)
-                        }
-                        Button("清空收纳架全部截图") {
-                            coordinator.clearAllShelfItems()
-                        }
-                    }
-
-                GlassEffectContainer(spacing: 6) {
-                    HStack(spacing: 6) {
-                        Button("标注") {
-                            AnnotationEditorCoordinator.shared.openEditor(for: item.cgImage)
-                        }
-                        Button("贴图") {
-                            PinnedImageManager.shared.pin(image: nsImage)
-                        }
-                        Button("OCR") {
-                            Task { @MainActor in
-                                if let res = try? await VisionOCRService.recognizeTextAndCodes(from: item.cgImage),
-                                   !res.fullText.isEmpty {
-                                    NSPasteboard.general.clearContents()
-                                    NSPasteboard.general.setString(res.fullText, forType: .string)
-                                }
-                            }
-                        }
-                        Button("看图") {
-                            ImageViewerCoordinator.shared.openImage(at: item.tempFileURL)
-                        }
-                        Button("保存") {
-                            onSave(item, .png)
-                        }
-                        .buttonStyle(.glassProminent)
-                    }
-                    .buttonStyle(.glass)
-                    .controlSize(.small)
-                }
-            }
-        }
-        .padding(12)
     }
 }

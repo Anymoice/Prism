@@ -1,6 +1,7 @@
 import AppKit
 import AVFoundation
 import CoreGraphics
+import CoreMedia
 import ImageIO
 import Observation
 import ScreenCaptureKit
@@ -8,22 +9,29 @@ import SwiftUI
 import UniformTypeIdentifiers
 
 /// High-definition macOS 26+ Screen Recorder powered by `ScreenCaptureKit` (`SCStream`) + `AVAssetWriter`.
-/// Supports driverless system audio capture, microphone track, invisible Liquid Glass HUD capsule,
-/// circular Camera PiP overlay, Keystroke HUD capsule, and MP4 / Animated GIF export.
+/// - Crash-safe 2-second fragmented `.mov` live capture + `<0.2s` lossless passthrough `.mp4` remux on stop.
+/// - Window-isolated recording (`SCContentFilter(desktopIndependentWindow:)`) via interactive Window Picker.
+/// - Single-app audio isolation (`isolatedAudioBundleID`) via dedicated audio-only `SCContentFilter`.
+/// - Live microphone/audio RMS level meter in invisible Liquid Glass HUD capsule.
+/// - Scroll-wheel resizable (`100pt–360pt`) Camera PiP overlay with Circle / Rounded-Rect right-click switch.
+/// - Bounded-memory disk-spooled GIF frame capture (zero RAM spike on 60s+ GIF recordings).
 @MainActor
 @Observable
 public final class ScreenRecorderEngine: NSObject {
     public static let shared = ScreenRecorderEngine()
 
     public enum OutputFormat: String, CaseIterable, Sendable {
-        case mp4 = "MP4 (HEVC 60fps)"
+        case mp4 = "MP4 (HEVC / H.264)"
         case gif = "GIF 动图"
     }
 
     public private(set) var isRecording: Bool = false
     public private(set) var isPaused: Bool = false
     public private(set) var elapsedSeconds: Int = 0
+    public private(set) var audioPeakLevel: Double = 0.0
     public var selectedFormat: OutputFormat = .mp4
+    /// Empty string = record all system audio; non-empty bundleID = isolate only that application's audio.
+    public var isolatedAudioBundleID: String = ""
     public var showCameraOverlay: Bool = false {
         didSet { syncCameraOverlay() }
     }
@@ -32,9 +40,11 @@ public final class ScreenRecorderEngine: NSObject {
     }
 
     private var scStream: SCStream?
+    private var isolatedAudioStream: SCStream?
     private var streamDelegateProxy: StreamSampleForwarder?
     private var hudPanel: LiquidGlassPanel?
-    private var cameraPanel: NSPanel?
+    private var windowPickerPanel: LiquidGlassPanel?
+    private var cameraPanel: CameraPiPPanel?
     private var cameraSession: AVCaptureSession?
     private var keystrokeTap: CFMachPort?
     private var keystrokeRunLoopSource: CFRunLoopSource?
@@ -59,6 +69,72 @@ public final class ScreenRecorderEngine: NSObject {
         }
     }
 
+    // MARK: - Interactive Window Picker for Pure Window-Isolated Recording
+
+    public func presentWindowPickerAndRecord() {
+        guard PrismSettings.shared.isRecorderEnabled, !isRecording else { return }
+        Task { @MainActor in
+            let liveOK = await PermissionsCenter.shared.probeScreenCaptureLive()
+            guard liveOK else {
+                PermissionsCenter.shared.presentScreenCaptureTroubleshooter(
+                    error: NSError(domain: "Prism.TCC", code: -1, userInfo: [NSLocalizedDescriptionKey: "ScreenCaptureKit 未获得授权"])
+                )
+                return
+            }
+            guard let shareable = try? await SCShareableContent.excludingDesktopWindows(true, onScreenWindowsOnly: true) else {
+                return
+            }
+            let selfBundle = Bundle.main.bundleIdentifier
+            let candidates = shareable.windows.filter { win in
+                win.isOnScreen &&
+                win.windowLayer == 0 &&
+                win.frame.width >= 160 &&
+                win.frame.height >= 100 &&
+                win.owningApplication?.bundleIdentifier != selfBundle
+            }
+
+            windowPickerPanel?.close()
+            let screen = NSScreen.main?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
+            let size = NSSize(width: 480, height: 400)
+            let rect = NSRect(x: screen.midX - size.width / 2, y: screen.midY - size.height / 2, width: size.width, height: size.height)
+
+            let panel = WindowPickerKeyPanel(
+                contentRect: rect,
+                cornerRadius: 20,
+                glassStyle: .regular,
+                activatesApp: true,
+                level: .floating
+            ) {
+                WindowRecordingPickerView(
+                    windows: candidates,
+                    onSelect: { [weak self] chosen in
+                        self?.windowPickerPanel?.close()
+                        self?.windowPickerPanel = nil
+                        Task { @MainActor in
+                            await self?.startWindowRecordingWithCountdown(scWindow: chosen)
+                        }
+                    },
+                    onCancel: { [weak self] in
+                        self?.windowPickerPanel?.close()
+                        self?.windowPickerPanel = nil
+                    }
+                )
+            }
+            windowPickerPanel = panel
+            panel.makeKeyAndOrderFront(nil)
+            NSApp.activate(ignoringOtherApps: true)
+        }
+    }
+
+    public func startWindowRecordingWithCountdown(scWindow: SCWindow) async {
+        guard PrismSettings.shared.isRecorderEnabled, !isRecording else { return }
+        let countdown = PrismSettings.shared.recorderCountdownSeconds
+        if countdown > 0 {
+            await countdownOverlay.run(seconds: countdown)
+        }
+        await startRecordingSession(cropRect: nil, isolatedWindow: scWindow)
+    }
+
     public func startRecordingWithCountdown(cropRect: CGRect? = nil) async {
         guard PrismSettings.shared.isRecorderEnabled, !isRecording else { return }
         let liveOK = await PermissionsCenter.shared.probeScreenCaptureLive()
@@ -76,6 +152,10 @@ public final class ScreenRecorderEngine: NSObject {
     }
 
     public func startRecordingFullScreen(cropRect: CGRect? = nil) async {
+        await startRecordingSession(cropRect: cropRect, isolatedWindow: nil)
+    }
+
+    private func startRecordingSession(cropRect: CGRect?, isolatedWindow: SCWindow?) async {
         guard PrismSettings.shared.isRecorderEnabled, !isRecording else { return }
 
         let settings = PrismSettings.shared
@@ -96,7 +176,7 @@ public final class ScreenRecorderEngine: NSObject {
             mouseFeedbackOverlay.start(
                 showClicks: settings.showMouseClickEffects,
                 showHalo: settings.showCursorHaloDuringRecording,
-                cropRect: cropRect
+                cropRect: isolatedWindow?.frame ?? cropRect
             )
             if showCameraOverlay {
                 syncCameraOverlay()
@@ -106,37 +186,63 @@ public final class ScreenRecorderEngine: NSObject {
             }
 
             let shareable = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
-            guard let display = shareable.displays.first else { return }
-
-            let hudWindowNumber = hudPanel?.windowNumber
-            let excludedWindows = shareable.windows.filter { win in
-                if let hudWindowNumber, Int(win.windowID) == hudWindowNumber {
-                    return true
+            let mouseLoc = NSEvent.mouseLocation
+            let activeScreen = NSScreen.screens.first(where: { $0.frame.contains(mouseLoc) }) ?? NSScreen.main ?? NSScreen.screens.first
+            let scale: CGFloat = activeScreen?.backingScaleFactor ?? 2.0
+            let display: SCDisplay? = {
+                if let activeScreen,
+                   let num = activeScreen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? CGDirectDisplayID,
+                   let exact = shareable.displays.first(where: { $0.displayID == num }) {
+                    return exact
                 }
-                return false
-            }
+                return shareable.displays.first
+            }()
+            guard let targetDisplay = display else { return }
 
-            let filter = SCContentFilter(display: display, excludingWindows: excludedWindows)
+            let filter: SCContentFilter
             let config = SCStreamConfiguration()
-            let scale: CGFloat = NSScreen.main?.backingScaleFactor ?? 2.0
 
-            if let cropRect {
-                config.sourceRect = cropRect
-                config.width = max(Int(cropRect.width * scale) & ~1, 2)
-                config.height = max(Int(cropRect.height * scale) & ~1, 2)
+            if let isolatedWindow {
+                filter = SCContentFilter(desktopIndependentWindow: isolatedWindow)
+                config.width = max(Int(isolatedWindow.frame.width * scale) & ~1, 2)
+                config.height = max(Int(isolatedWindow.frame.height * scale) & ~1, 2)
             } else {
-                config.width = max(Int(CGFloat(display.width) * scale) & ~1, 2)
-                config.height = max(Int(CGFloat(display.height) * scale) & ~1, 2)
+                let hudWindowNumber = hudPanel?.windowNumber
+                let excludedWindows = shareable.windows.filter { win in
+                    if let hudWindowNumber, Int(win.windowID) == hudWindowNumber {
+                        return true
+                    }
+                    return false
+                }
+                filter = SCContentFilter(display: targetDisplay, excludingWindows: excludedWindows)
+
+                if let cropRect {
+                    config.sourceRect = cropRect
+                    config.width = max(Int(cropRect.width * scale) & ~1, 2)
+                    config.height = max(Int(cropRect.height * scale) & ~1, 2)
+                } else {
+                    config.width = max(Int(CGFloat(targetDisplay.width) * scale) & ~1, 2)
+                    config.height = max(Int(CGFloat(targetDisplay.height) * scale) & ~1, 2)
+                }
             }
+
+            let wantsSystemAudio = (selectedFormat == .mp4) && settings.recordSystemAudio
+            let wantsMic = (selectedFormat == .mp4) && settings.recordMicrophone
+            let targetAudioApp: SCRunningApplication? = {
+                guard wantsSystemAudio, !isolatedAudioBundleID.isEmpty else { return nil }
+                return shareable.applications.first(where: { $0.bundleIdentifier == isolatedAudioBundleID })
+            }()
 
             let fps = selectedFormat == .gif ? 15 : max(settings.recorderFPS, 30)
             config.minimumFrameInterval = CMTime(value: 1, timescale: CMTimeScale(fps))
             config.showsCursor = true
-            config.capturesAudio = (selectedFormat == .mp4) && settings.recordSystemAudio
+            // If isolating a single app's audio, main video stream disables global audio and a dedicated audio stream captures only targetAudioApp
+            config.capturesAudio = wantsSystemAudio && (targetAudioApp == nil)
+            config.excludesCurrentProcessAudio = true
             config.sampleRate = 48_000
             config.channelCount = 2
             if #available(macOS 26.0, *) {
-                config.captureMicrophone = (selectedFormat == .mp4) && settings.recordMicrophone
+                config.captureMicrophone = wantsMic
             }
 
             let forwarder = try StreamSampleForwarder(
@@ -145,13 +251,17 @@ public final class ScreenRecorderEngine: NSObject {
                 height: config.height,
                 isGIF: selectedFormat == .gif,
                 useH264: settings.recorderCodec == .h264,
-                capturesAudio: config.capturesAudio,
-                capturesMicrophone: (selectedFormat == .mp4) && settings.recordMicrophone
-            )
+                capturesAudio: wantsSystemAudio,
+                capturesMicrophone: wantsMic
+            ) { [weak self] rms in
+                Task { @MainActor in
+                    self?.audioPeakLevel = rms
+                }
+            }
             self.streamDelegateProxy = forwarder
 
-            let stream = SCStream(filter: filter, configuration: config, delegate: nil)
             let queue = DispatchQueue(label: "com.anymoice.prism.recorder.writer", qos: .userInitiated)
+            let stream = SCStream(filter: filter, configuration: config, delegate: nil)
             try stream.addStreamOutput(forwarder, type: .screen, sampleHandlerQueue: queue)
             if config.capturesAudio {
                 try? stream.addStreamOutput(forwarder, type: .audio, sampleHandlerQueue: queue)
@@ -159,12 +269,30 @@ public final class ScreenRecorderEngine: NSObject {
             if #available(macOS 26.0, *), config.captureMicrophone {
                 try? stream.addStreamOutput(forwarder, type: .microphone, sampleHandlerQueue: queue)
             }
-
             try await stream.startCapture()
             self.scStream = stream
+
+            // Optional dedicated single-app audio isolation stream
+            if let targetAudioApp {
+                let audioFilter = SCContentFilter(display: targetDisplay, including: [targetAudioApp], exceptingWindows: [])
+                let audioCfg = SCStreamConfiguration()
+                audioCfg.width = 16
+                audioCfg.height = 16
+                audioCfg.minimumFrameInterval = CMTime(value: 1, timescale: 1)
+                audioCfg.capturesAudio = true
+                audioCfg.excludesCurrentProcessAudio = true
+                audioCfg.sampleRate = 48_000
+                audioCfg.channelCount = 2
+                let aStream = SCStream(filter: audioFilter, configuration: audioCfg, delegate: nil)
+                try? aStream.addStreamOutput(forwarder, type: .audio, sampleHandlerQueue: queue)
+                try? await aStream.startCapture()
+                self.isolatedAudioStream = aStream
+            }
+
             self.isRecording = true
             self.isPaused = false
             self.elapsedSeconds = 0
+            self.audioPeakLevel = 0
             startTimer()
         } catch {
             await cleanupAfterStop()
@@ -183,6 +311,11 @@ public final class ScreenRecorderEngine: NSObject {
         timerTask?.cancel()
 
         let capturedClicks = mouseFeedbackOverlay.stopAndReturnClicks()
+
+        if let isolatedAudioStream {
+            try? await isolatedAudioStream.stopCapture()
+        }
+        isolatedAudioStream = nil
 
         if let scStream {
             try? await scStream.stopCapture()
@@ -210,6 +343,7 @@ public final class ScreenRecorderEngine: NSObject {
     private func cleanupAfterStop() async {
         isRecording = false
         isPaused = false
+        audioPeakLevel = 0
         timerTask?.cancel()
         hudPanel?.close()
         hudPanel = nil
@@ -235,7 +369,7 @@ public final class ScreenRecorderEngine: NSObject {
     private func presentRecorderHUD() {
         hudPanel?.close()
         let screen = NSScreen.main?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1280, height: 800)
-        let rect = NSRect(x: screen.midX - 185, y: screen.maxY - 64, width: 370, height: 48)
+        let rect = NSRect(x: screen.midX - 205, y: screen.maxY - 64, width: 410, height: 48)
 
         let panel = LiquidGlassPanel(
             contentRect: rect,
@@ -251,7 +385,7 @@ public final class ScreenRecorderEngine: NSObject {
         panel.orderFrontRegardless()
     }
 
-    // MARK: - Circular Liquid Glass Camera PiP Overlay
+    // MARK: - Scroll-Resizable Camera PiP Overlay (Circle / Rounded-Rect + Mirror)
 
     private func syncCameraOverlay() {
         if showCameraOverlay && isRecording {
@@ -267,45 +401,19 @@ public final class ScreenRecorderEngine: NSObject {
     private func presentCameraBubble() {
         guard cameraPanel == nil else { return }
         let session = AVCaptureSession()
-        session.sessionPreset = .medium
+        session.sessionPreset = .high
         guard let device = AVCaptureDevice.default(for: .video),
               let input = try? AVCaptureDeviceInput(device: device),
               session.canAddInput(input) else { return }
         session.addInput(input)
 
         let screen = NSScreen.main?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1280, height: 800)
-        let diameter: CGFloat = 156
+        let diameter: CGFloat = 168
         let rect = NSRect(x: screen.minX + 28, y: screen.minY + 28, width: diameter, height: diameter)
 
-        let panel = NSPanel(
-            contentRect: rect,
-            styleMask: [.borderless, .nonactivatingPanel],
-            backing: .buffered,
-            defer: false
-        )
-        panel.isOpaque = false
-        panel.backgroundColor = .clear
-        panel.level = .floating
-        panel.hasShadow = true
-        panel.isMovableByWindowBackground = true
-        panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
-
-        let glassRing = NSGlassEffectView(frame: NSRect(origin: .zero, size: rect.size))
-        glassRing.cornerRadius = diameter / 2
-        glassRing.style = .clear
-
-        let previewContainer = NSView(frame: NSRect(origin: .zero, size: rect.size).insetBy(dx: 5, dy: 5))
-        previewContainer.wantsLayer = true
-        let previewLayer = AVCaptureVideoPreviewLayer(session: session)
-        previewLayer.videoGravity = .resizeAspectFill
-        previewLayer.frame = previewContainer.bounds
-        previewLayer.cornerRadius = (diameter - 10) / 2
-        previewLayer.masksToBounds = true
-        previewContainer.layer?.addSublayer(previewLayer)
-
-        glassRing.contentView = previewContainer
-        panel.contentView = glassRing
-
+        let panel = CameraPiPPanel(contentRect: rect, session: session) { [weak self] in
+            self?.showCameraOverlay = false
+        }
         session.startRunning()
         cameraSession = session
         cameraPanel = panel
@@ -412,11 +520,216 @@ public final class ScreenRecorderEngine: NSObject {
     }
 }
 
-// MARK: - Background AVAssetWriter & GIF Stream Sample Forwarder
+// MARK: - Scroll-Resizable Camera PiP Floating Panel (Circle / Rounded-Rect + Mirror)
+
+@MainActor
+private final class CameraPiPPanel: NSPanel {
+    private let glassRing: NSGlassEffectView
+    private let previewContainer: NSView
+    private let previewLayer: AVCaptureVideoPreviewLayer
+    private let onRequestClose: () -> Void
+    private var isCircular: Bool = true
+    private var isMirrored: Bool = true
+    private var currentDimension: CGFloat
+
+    init(contentRect: NSRect, session: AVCaptureSession, onRequestClose: @escaping () -> Void) {
+        self.currentDimension = contentRect.width
+        self.onRequestClose = onRequestClose
+        self.glassRing = NSGlassEffectView(frame: NSRect(origin: .zero, size: contentRect.size))
+        self.previewContainer = NSView(frame: NSRect(origin: .zero, size: contentRect.size).insetBy(dx: 5, dy: 5))
+        self.previewLayer = AVCaptureVideoPreviewLayer(session: session)
+
+        super.init(
+            contentRect: contentRect,
+            styleMask: [.borderless, .nonactivatingPanel],
+            backing: .buffered,
+            defer: false
+        )
+
+        self.isOpaque = false
+        self.backgroundColor = .clear
+        self.level = .floating
+        self.hasShadow = true
+        self.isMovableByWindowBackground = true
+        self.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
+
+        glassRing.style = .clear
+        glassRing.autoresizingMask = [.width, .height]
+
+        previewContainer.wantsLayer = true
+        previewLayer.videoGravity = .resizeAspectFill
+        previewLayer.masksToBounds = true
+        previewContainer.layer?.addSublayer(previewLayer)
+
+        glassRing.contentView = previewContainer
+        self.contentView = glassRing
+        applyShapeAndMirror()
+    }
+
+    private func applyShapeAndMirror() {
+        let size = self.frame.size
+        glassRing.frame = NSRect(origin: .zero, size: size)
+        glassRing.cornerRadius = isCircular ? (size.height / 2) : 22
+
+        let inner = NSRect(origin: .zero, size: size).insetBy(dx: 5, dy: 5)
+        previewContainer.frame = inner
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        previewLayer.frame = previewContainer.bounds
+        previewLayer.cornerRadius = isCircular ? (inner.height / 2) : 17
+        previewLayer.setAffineTransform(isMirrored ? CGAffineTransform(scaleX: -1, y: 1) : .identity)
+        CATransaction.commit()
+    }
+
+    override func scrollWheel(with event: NSEvent) {
+        let next = min(max(currentDimension + event.scrollingDeltaY * 1.4, 100), 360)
+        resizeBubble(to: next)
+    }
+
+    private func resizeBubble(to dim: CGFloat) {
+        currentDimension = dim
+        let newSize = isCircular ? NSSize(width: dim, height: dim) : NSSize(width: round(dim * 1.28), height: dim)
+        var f = self.frame
+        let center = CGPoint(x: f.midX, y: f.midY)
+        f.size = newSize
+        f.origin = CGPoint(x: center.x - newSize.width / 2, y: center.y - newSize.height / 2)
+        setFrame(f, display: true)
+        applyShapeAndMirror()
+    }
+
+    override func rightMouseDown(with event: NSEvent) {
+        let menu = NSMenu(title: "摄像头画中画")
+        let shapeItem = NSMenuItem(
+            title: isCircular ? "切换为圆角矩形画中画 (16:12)" : "切换为圆形人像画中画",
+            action: #selector(toggleShape),
+            keyEquivalent: ""
+        )
+        shapeItem.target = self
+        menu.addItem(shapeItem)
+
+        let mirrorItem = NSMenuItem(
+            title: isMirrored ? "取消水平镜像" : "开启水平镜像",
+            action: #selector(toggleMirror),
+            keyEquivalent: ""
+        )
+        mirrorItem.target = self
+        menu.addItem(mirrorItem)
+
+        menu.addItem(.separator())
+        for (label, dim) in [("小尺寸 (120pt)", CGFloat(120)), ("标准尺寸 (168pt)", CGFloat(168)), ("大尺寸 (260pt)", CGFloat(260))] {
+            let item = NSMenuItem(title: label, action: #selector(selectSizePreset(_:)), keyEquivalent: "")
+            item.target = self
+            item.representedObject = dim
+            menu.addItem(item)
+        }
+
+        menu.addItem(.separator())
+        let closeItem = NSMenuItem(title: "关闭摄像头浮窗", action: #selector(closeBubble), keyEquivalent: "")
+        closeItem.target = self
+        menu.addItem(closeItem)
+
+        if let contentView {
+            NSMenu.popUpContextMenu(menu, with: event, for: contentView)
+        }
+    }
+
+    @objc private func toggleShape() {
+        isCircular.toggle()
+        resizeBubble(to: currentDimension)
+    }
+
+    @objc private func toggleMirror() {
+        isMirrored.toggle()
+        applyShapeAndMirror()
+    }
+
+    @objc private func selectSizePreset(_ sender: NSMenuItem) {
+        if let dim = sender.representedObject as? CGFloat {
+            resizeBubble(to: dim)
+        }
+    }
+
+    @objc private func closeBubble() {
+        onRequestClose()
+    }
+}
+
+// MARK: - Window Picker UI for Pure Single-Window Recording
+
+private final class WindowPickerKeyPanel: LiquidGlassPanel {
+    override var canBecomeKey: Bool { true }
+}
+
+private struct WindowRecordingPickerView: View {
+    let windows: [SCWindow]
+    let onSelect: (SCWindow) -> Void
+    let onCancel: () -> Void
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            HStack {
+                Label("选择要纯净隔离录制的窗口（自动剔除桌面背景与其他重叠弹窗）", systemImage: "macwindow.badge.plus")
+                    .font(.subheadline.bold())
+                Spacer()
+                Button("取消", action: onCancel)
+                    .buttonStyle(.glass)
+                    .controlSize(.small)
+            }
+
+            Divider().opacity(0.3)
+
+            if windows.isEmpty {
+                Text("当前桌面没有可录制的应用窗口")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else {
+                ScrollView {
+                    LazyVStack(spacing: 6) {
+                        ForEach(windows, id: \.windowID) { win in
+                            let appName = win.owningApplication?.applicationName ?? "应用"
+                            let winTitle = (win.title?.isEmpty == false) ? win.title! : "主窗口"
+                            Button {
+                                onSelect(win)
+                            } label: {
+                                HStack {
+                                    Image(systemName: "macwindow")
+                                        .foregroundStyle(.cyan)
+                                    VStack(alignment: .leading, spacing: 2) {
+                                        Text("\(appName) — \(winTitle)")
+                                            .font(.subheadline.weight(.medium))
+                                            .lineLimit(1)
+                                        Text("\(Int(win.frame.width)) × \(Int(win.frame.height)) pt")
+                                            .font(.caption2.monospacedDigit())
+                                            .foregroundStyle(.secondary)
+                                    }
+                                    Spacer()
+                                    Text("开始录制")
+                                        .font(.caption.weight(.semibold))
+                                        .foregroundStyle(.cyan)
+                                }
+                                .padding(.horizontal, 12)
+                                .padding(.vertical, 8)
+                                .background(RoundedRectangle(cornerRadius: 10).fill(.primary.opacity(0.06)))
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
+                }
+            }
+        }
+        .padding(16)
+    }
+}
+
+// MARK: - Crash-Safe Fragmented AVAssetWriter & Disk-Spooled GIF Stream Sample Forwarder
 
 private final class StreamSampleForwarder: NSObject, SCStreamOutput, @unchecked Sendable {
     private let outputURL: URL
+    private let fragmentedRecoveryURL: URL
+    private let gifSpoolDir: URL
     private let isGIF: Bool
+    private let onAudioLevel: @Sendable (Double) -> Void
     private let lock = NSLock()
     private var paused: Bool = false
 
@@ -425,8 +738,10 @@ private final class StreamSampleForwarder: NSObject, SCStreamOutput, @unchecked 
     private var systemAudioInput: AVAssetWriterInput?
     private var micAudioInput: AVAssetWriterInput?
     private var sessionStarted = false
+    private var lastMeterDispatchUptime: TimeInterval = 0
 
-    private var gifFrames: [CGImage] = []
+    private var spooledGIFFrameURLs: [URL] = []
+    private let maxGIFFrames = 900 // Up to 60s @ 15fps with ~0 MB resident RAM
     private let ciContext = CIContext()
 
     init(
@@ -436,14 +751,28 @@ private final class StreamSampleForwarder: NSObject, SCStreamOutput, @unchecked 
         isGIF: Bool,
         useH264: Bool = false,
         capturesAudio: Bool,
-        capturesMicrophone: Bool
+        capturesMicrophone: Bool,
+        onAudioLevel: @escaping @Sendable (Double) -> Void
     ) throws {
         self.outputURL = outputURL
+        self.fragmentedRecoveryURL = outputURL
+            .deletingPathExtension()
+            .appendingPathExtension("prism-recovery.mov")
+        self.gifSpoolDir = URL(fileURLWithPath: NSTemporaryDirectory())
+            .appendingPathComponent("PrismGIFSpool-\(UUID().uuidString)", isDirectory: true)
         self.isGIF = isGIF
+        self.onAudioLevel = onAudioLevel
         super.init()
 
-        if !isGIF {
-            let writer = try AVAssetWriter(outputURL: outputURL, fileType: .mp4)
+        if isGIF {
+            try? FileManager.default.createDirectory(at: gifSpoolDir, withIntermediateDirectories: true)
+        } else {
+            try? FileManager.default.removeItem(at: fragmentedRecoveryURL)
+            // Write to a 2-second fragmented QuickTime .mov container so mid-recording power loss / crash
+            // preserves a 100% playable file up to the last 2 seconds!
+            let writer = try AVAssetWriter(outputURL: fragmentedRecoveryURL, fileType: .mov)
+            writer.movieFragmentInterval = CMTime(seconds: 2, preferredTimescale: 600)
+
             let videoSettings: [String: Any] = [
                 AVVideoCodecKey: useH264 ? AVVideoCodecType.h264 : AVVideoCodecType.hevc,
                 AVVideoWidthKey: width,
@@ -483,27 +812,29 @@ private final class StreamSampleForwarder: NSObject, SCStreamOutput, @unchecked 
     }
 
     func setPaused(_ value: Bool) {
-        lock.lock()
-        paused = value
-        lock.unlock()
+        lock.withLock { paused = value }
     }
 
     func stream(_ stream: SCStream, didOutputSampleBuffer sampleBuffer: CMSampleBuffer, of type: SCStreamOutputType) {
         guard CMSampleBufferDataIsReady(sampleBuffer) else { return }
-        lock.lock()
-        let currentlyPaused = paused
-        lock.unlock()
+        let currentlyPaused = lock.withLock { paused }
         if currentlyPaused { return }
 
         if isGIF {
-            guard type == .screen,
-                  gifFrames.count < 450,
+            guard type == .screen else { return }
+            let currentCount = lock.withLock { spooledGIFFrameURLs.count }
+            guard currentCount < maxGIFFrames,
                   let pixelBuffer = CMSampleBufferGetImageBuffer(sampleBuffer) else { return }
             let ci = CIImage(cvPixelBuffer: pixelBuffer).transformed(by: CGAffineTransform(scaleX: 0.5, y: 0.5))
             if let cg = ciContext.createCGImage(ci, from: ci.extent) {
-                lock.lock()
-                gifFrames.append(cg)
-                lock.unlock()
+                let frameURL = gifSpoolDir.appendingPathComponent(String(format: "f-%05d.jpg", currentCount))
+                if let dest = CGImageDestinationCreateWithURL(frameURL as CFURL, UTType.jpeg.identifier as CFString, 1, nil) {
+                    let props = [kCGImageDestinationLossyCompressionQuality: 0.86] as CFDictionary
+                    CGImageDestinationAddImage(dest, cg, props)
+                    if CGImageDestinationFinalize(dest) {
+                        lock.withLock { spooledGIFFrameURLs.append(frameURL) }
+                    }
+                }
             }
             return
         }
@@ -527,42 +858,104 @@ private final class StreamSampleForwarder: NSObject, SCStreamOutput, @unchecked 
             if let systemAudioInput, systemAudioInput.isReadyForMoreMediaData {
                 systemAudioInput.append(sampleBuffer)
             }
+            if micAudioInput == nil {
+                reportAudioPeakIfDue(from: sampleBuffer)
+            }
         } else if #available(macOS 26.0, *), type == .microphone, sessionStarted {
             if let micAudioInput, micAudioInput.isReadyForMoreMediaData {
                 micAudioInput.append(sampleBuffer)
             }
+            reportAudioPeakIfDue(from: sampleBuffer)
         }
     }
 
-    private func drainGIFFrames() -> [CGImage] {
-        lock.withLock {
-            let frames = gifFrames
-            gifFrames.removeAll()
-            return frames
+    private func reportAudioPeakIfDue(from sampleBuffer: CMSampleBuffer) {
+        let now = ProcessInfo.processInfo.systemUptime
+        let shouldSample: Bool = lock.withLock {
+            if now - lastMeterDispatchUptime >= 0.085 {
+                lastMeterDispatchUptime = now
+                return true
+            }
+            return false
         }
+        guard shouldSample,
+              let block = CMSampleBufferGetDataBuffer(sampleBuffer) else { return }
+
+        var totalLen = 0
+        var dataPtr: UnsafeMutablePointer<Int8>?
+        guard CMBlockBufferGetDataPointer(block, atOffset: 0, lengthAtOffsetOut: nil, totalLengthOut: &totalLen, dataPointerOut: &dataPtr) == noErr,
+              let ptr = dataPtr, totalLen >= 16 else { return }
+
+        // Check format description for Float32 vs Int16 PCM
+        var isFloat = false
+        if let desc = CMSampleBufferGetFormatDescription(sampleBuffer),
+           let asbd = CMAudioFormatDescriptionGetStreamBasicDescription(desc) {
+            isFloat = (asbd.pointee.mFormatFlags & kAudioFormatFlagIsFloat) != 0
+        }
+
+        var sumSq: Double = 0
+        var count = 0
+        if isFloat {
+            let floatCount = min(totalLen / 4, 256)
+            ptr.withMemoryRebound(to: Float.self, capacity: floatCount) { fPtr in
+                for i in stride(from: 0, to: floatCount, by: 4) {
+                    let s = Double(fPtr[i])
+                    if s.isFinite {
+                        sumSq += s * s
+                        count += 1
+                    }
+                }
+            }
+        } else {
+            let int16Count = min(totalLen / 2, 256)
+            ptr.withMemoryRebound(to: Int16.self, capacity: int16Count) { iPtr in
+                for i in stride(from: 0, to: int16Count, by: 4) {
+                    let s = Double(iPtr[i]) / 32768.0
+                    sumSq += s * s
+                    count += 1
+                }
+            }
+        }
+
+        guard count > 0 else { return }
+        let rms = sqrt(sumSq / Double(count))
+        let normalized = min(max(pow(rms * 3.2, 0.55), 0.0), 1.0)
+        onAudioLevel(normalized)
     }
 
     func finishWriting() async {
         if isGIF {
-            let frames = drainGIFFrames()
-            guard !frames.isEmpty,
+            let frameURLs = lock.withLock {
+                let copy = spooledGIFFrameURLs
+                spooledGIFFrameURLs.removeAll()
+                return copy
+            }
+            defer { try? FileManager.default.removeItem(at: gifSpoolDir) }
+
+            guard !frameURLs.isEmpty,
                   let dest = CGImageDestinationCreateWithURL(
                       outputURL as CFURL,
                       UTType.gif.identifier as CFString,
-                      frames.count,
+                      frameURLs.count,
                       nil
                   ) else { return }
             let fileProps = [kCGImagePropertyGIFDictionary: [kCGImagePropertyGIFLoopCount: 0]] as CFDictionary
             let frameProps = [kCGImagePropertyGIFDictionary: [kCGImagePropertyGIFDelayTime: 0.07]] as CFDictionary
             CGImageDestinationSetProperties(dest, fileProps)
-            for frame in frames {
-                CGImageDestinationAddImage(dest, frame, frameProps)
+            for fURL in frameURLs {
+                if let src = CGImageSourceCreateWithURL(fURL as CFURL, nil),
+                   let cg = CGImageSourceCreateImageAtIndex(src, 0, nil) {
+                    CGImageDestinationAddImage(dest, cg, frameProps)
+                }
             }
             CGImageDestinationFinalize(dest)
             return
         }
 
-        guard let writer = assetWriter, sessionStarted else { return }
+        guard let writer = assetWriter, sessionStarted else {
+            try? FileManager.default.removeItem(at: fragmentedRecoveryURL)
+            return
+        }
         videoInput?.markAsFinished()
         systemAudioInput?.markAsFinished()
         micAudioInput?.markAsFinished()
@@ -571,13 +964,28 @@ private final class StreamSampleForwarder: NSObject, SCStreamOutput, @unchecked 
                 cont.resume()
             }
         }
+
+        // Fast lossless passthrough remux from crash-safe fragmented .mov -> standard .mp4 (< 0.2s)
+        try? FileManager.default.removeItem(at: outputURL)
+        let asset = AVURLAsset(url: fragmentedRecoveryURL)
+        if let exporter = AVAssetExportSession(asset: asset, presetName: AVAssetExportPresetPassthrough) {
+            do {
+                try await exporter.export(to: outputURL, as: .mp4)
+                try? FileManager.default.removeItem(at: fragmentedRecoveryURL)
+                return
+            } catch {
+                // Fallback: preserve recording by moving the playable .mov directly
+            }
+        }
+        try? FileManager.default.moveItem(at: fragmentedRecoveryURL, to: outputURL)
     }
 }
 
-// MARK: - Recorder HUD Views
+// MARK: - Recorder HUD Views (With Live Audio Waveform Level Meter)
 
 private struct RecorderHUDCapsuleView: View {
     private let recorder = ScreenRecorderEngine.shared
+    private let settings = PrismSettings.shared
     @State private var drawingActive = false
 
     var body: some View {
@@ -589,6 +997,11 @@ private struct RecorderHUDCapsuleView: View {
 
                 Text(formattedDuration(recorder.elapsedSeconds))
                     .font(.system(.subheadline, design: .monospaced).weight(.semibold))
+
+                if settings.recordMicrophone || settings.recordSystemAudio {
+                    AudioLevelMeterBars(level: recorder.audioPeakLevel)
+                        .help("实时音频电平表")
+                }
 
                 Button {
                     recorder.togglePause()
@@ -628,7 +1041,7 @@ private struct RecorderHUDCapsuleView: View {
                 }
                 .buttonStyle(.glass)
                 .controlSize(.small)
-                .help("摄像头画中画")
+                .help("摄像头画中画（滚轮缩放 · 右键切形状）")
 
                 Button {
                     Task { await recorder.stopRecording() }
@@ -646,6 +1059,24 @@ private struct RecorderHUDCapsuleView: View {
 
     private func formattedDuration(_ total: Int) -> String {
         String(format: "%02d:%02d", total / 60, total % 60)
+    }
+}
+
+private struct AudioLevelMeterBars: View {
+    let level: Double
+
+    var body: some View {
+        HStack(alignment: .bottom, spacing: 2) {
+            ForEach(0..<5, id: \.self) { bar in
+                let threshold = Double(bar + 1) * 0.18
+                let active = level >= threshold
+                let barColor: Color = bar >= 4 ? .red : (bar >= 3 ? .yellow : .green)
+                RoundedRectangle(cornerRadius: 1.5)
+                    .fill(active ? barColor : Color.primary.opacity(0.2))
+                    .frame(width: 3, height: CGFloat(6 + bar * 2))
+            }
+        }
+        .frame(height: 16)
     }
 }
 

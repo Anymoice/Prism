@@ -27,6 +27,7 @@ public final class GitHubUpdateChecker {
         case upToDate(latestVersion: String)
         case updateAvailable(ReleaseInfo)
         case downloading(progress: Double, release: ReleaseInfo)
+        case installing(ReleaseInfo)
         case downloaded(localDMG: URL, release: ReleaseInfo)
         case failed(String)
     }
@@ -41,11 +42,11 @@ public final class GitHubUpdateChecker {
     private let repoName = "Prism"
 
     public var currentVersion: String {
-        Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "0.3.0"
+        Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.1.0"
     }
 
     public var currentBuildNumber: String {
-        Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "3"
+        Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "11"
     }
 
     public var hasAvailableUpdate: Bool {
@@ -70,6 +71,7 @@ public final class GitHubUpdateChecker {
     public func checkForUpdates(userInitiated: Bool) async {
         if case .checking = state { return }
         if case .downloading = state { return }
+        if case .installing = state { return }
 
         state = .checking
         let apiURL = URL(string: "https://api.github.com/repos/\(repoOwner)/\(repoName)/releases/latest")!
@@ -121,37 +123,134 @@ public final class GitHubUpdateChecker {
         }
     }
 
-    public func downloadAndMountDMG(for release: ReleaseInfo) async {
+    private func fetchDMGToDownloads(for release: ReleaseInfo) async throws -> URL {
         guard let dmgURL = release.dmgDownloadURL else {
+            throw NSError(domain: "PrismUpdater", code: 1, userInfo: [NSLocalizedDescriptionKey: "未找到 DMG 下载地址"])
+        }
+        state = .downloading(progress: 0.2, release: release)
+        let (tempURL, response) = try await URLSession.shared.download(from: dmgURL)
+        guard let http = response as? HTTPURLResponse, (200...299).contains(http.statusCode) else {
+            throw NSError(domain: "PrismUpdater", code: 2, userInfo: [NSLocalizedDescriptionKey: "下载安装包失败"])
+        }
+        let downloadsDir = FileManager.default.urls(for: .downloadsDirectory, in: .userDomainMask).first
+            ?? URL(fileURLWithPath: NSTemporaryDirectory())
+        let destURL = downloadsDir.appendingPathComponent("Prism-\(release.tagName).dmg")
+        try? FileManager.default.removeItem(at: destURL)
+        try FileManager.default.moveItem(at: tempURL, to: destURL)
+
+        let xattr = Process()
+        xattr.executableURL = URL(fileURLWithPath: "/usr/bin/xattr")
+        xattr.arguments = ["-dr", "com.apple.quarantine", destURL.path]
+        try? xattr.run()
+        xattr.waitUntilExit()
+        return destURL
+    }
+
+    public func downloadAndMountDMG(for release: ReleaseInfo) async {
+        guard release.dmgDownloadURL != nil else {
             NSWorkspace.shared.open(release.htmlURL)
             return
         }
-
-        state = .downloading(progress: 0.15, release: release)
         do {
-            let (tempURL, response) = try await URLSession.shared.download(from: dmgURL)
-            guard let http = response as? HTTPURLResponse, (200...299).contains(http.statusCode) else {
-                state = .failed("下载安装包失败，请改用浏览器打开 Release 页面下载。")
-                return
-            }
-
-            let downloadsDir = FileManager.default.urls(for: .downloadsDirectory, in: .userDomainMask).first
-                ?? URL(fileURLWithPath: NSTemporaryDirectory())
-            let destURL = downloadsDir.appendingPathComponent("Prism-\(release.tagName).dmg")
-            try? FileManager.default.removeItem(at: destURL)
-            try FileManager.default.moveItem(at: tempURL, to: destURL)
-
-            // Strip quarantine attribute on the downloaded self-use DMG so opening is seamless
-            let xattr = Process()
-            xattr.executableURL = URL(fileURLWithPath: "/usr/bin/xattr")
-            xattr.arguments = ["-dr", "com.apple.quarantine", destURL.path]
-            try? xattr.run()
-            xattr.waitUntilExit()
-
+            let destURL = try await fetchDMGToDownloads(for: release)
             state = .downloaded(localDMG: destURL, release: release)
             NSWorkspace.shared.open(destURL)
         } catch {
             state = .failed("下载失败：\(error.localizedDescription)")
+        }
+    }
+
+    /// Sparkle-grade 1-click self-updater: downloads `Prism.dmg` (if needed), silently mounts via `hdiutil`,
+    /// replaces the running `Prism.app` bundle in-place via `ditto`, strips quarantine, detaches, and relaunches.
+    public func installUpdateAndRelaunch(localDMG: URL? = nil, for release: ReleaseInfo) async {
+        let dmgFileURL: URL
+        if let existing = localDMG, FileManager.default.fileExists(atPath: existing.path) {
+            dmgFileURL = existing
+        } else {
+            guard release.dmgDownloadURL != nil else {
+                NSWorkspace.shared.open(release.htmlURL)
+                return
+            }
+            do {
+                dmgFileURL = try await fetchDMGToDownloads(for: release)
+            } catch {
+                state = .failed("下载更新包失败：\(error.localizedDescription)")
+                return
+            }
+        }
+
+        state = .installing(release)
+        let targetBundleURL = Bundle.main.bundleURL
+        let targetParent = targetBundleURL.deletingLastPathComponent()
+
+        guard targetBundleURL.pathExtension == "app",
+              FileManager.default.isWritableFile(atPath: targetParent.path) else {
+            state = .downloaded(localDMG: dmgFileURL, release: release)
+            NSWorkspace.shared.open(dmgFileURL)
+            return
+        }
+
+        let succeeded = await Task.detached(priority: .userInitiated) { () -> Bool in
+            let mountDir = URL(fileURLWithPath: NSTemporaryDirectory())
+                .appendingPathComponent("PrismAutoUpdateMount-\(UUID().uuidString)", isDirectory: true)
+            try? FileManager.default.createDirectory(at: mountDir, withIntermediateDirectories: true)
+
+            let attach = Process()
+            attach.executableURL = URL(fileURLWithPath: "/usr/bin/hdiutil")
+            attach.arguments = ["attach", "-nobrowse", "-readonly", "-quiet", "-mountpoint", mountDir.path, dmgFileURL.path]
+            do {
+                try attach.run()
+                attach.waitUntilExit()
+            } catch {
+                return false
+            }
+            guard attach.terminationStatus == 0 else { return false }
+
+            defer {
+                let detach = Process()
+                detach.executableURL = URL(fileURLWithPath: "/usr/bin/hdiutil")
+                detach.arguments = ["detach", mountDir.path, "-force", "-quiet"]
+                try? detach.run()
+                detach.waitUntilExit()
+                try? FileManager.default.removeItem(at: mountDir)
+            }
+
+            let sourceApp = mountDir.appendingPathComponent("Prism.app")
+            guard FileManager.default.fileExists(atPath: sourceApp.path) else { return false }
+
+            let stagingApp = targetParent.appendingPathComponent(".Prism-Update-\(UUID().uuidString).app")
+            defer { try? FileManager.default.removeItem(at: stagingApp) }
+
+            let copyProc = Process()
+            copyProc.executableURL = URL(fileURLWithPath: "/usr/bin/ditto")
+            copyProc.arguments = [sourceApp.path, stagingApp.path]
+            do {
+                try copyProc.run()
+                copyProc.waitUntilExit()
+            } catch {
+                return false
+            }
+            guard copyProc.terminationStatus == 0 else { return false }
+
+            let unquarantine = Process()
+            unquarantine.executableURL = URL(fileURLWithPath: "/usr/bin/xattr")
+            unquarantine.arguments = ["-dr", "com.apple.quarantine", stagingApp.path]
+            try? unquarantine.run()
+            unquarantine.waitUntilExit()
+
+            do {
+                _ = try FileManager.default.replaceItemAt(targetBundleURL, withItemAt: stagingApp)
+                return true
+            } catch {
+                return false
+            }
+        }.value
+
+        if succeeded {
+            PermissionsCenter.shared.relaunchSelf()
+        } else {
+            state = .downloaded(localDMG: dmgFileURL, release: release)
+            NSWorkspace.shared.open(dmgFileURL)
         }
     }
 

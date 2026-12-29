@@ -150,13 +150,13 @@ jobs:
         run: |
           TAG_NAME="${GITHUB_REF_NAME}"
           if [[ "$TAG_NAME" != v* ]]; then
-            TAG_NAME="v1.0.0"
+            TAG_NAME="v1.1.0"
           fi
           if gh release view "$TAG_NAME" >/dev/null 2>&1; then
             gh release upload "$TAG_NAME" Prism.dmg Prism-macOS.zip --clobber
           else
             gh release create "$TAG_NAME" Prism.dmg Prism-macOS.zip \
-              --title "Prism ${TAG_NAME} — macOS 26/27 Native 8-Module All-in-One Suite" \
-              --notes "Prism ${TAG_NAME} 正式大版本发布（macOS 26+/27 纯原生 Swift 6 + SwiftUI + AppKit 八合一效率套件）：1) 全新第 8 模块「鼠标滚轮增强」（独立原生 CGEventTap 引擎：仅反转外接鼠标滚轮、完全放行触控板、垂直/水平独立设置、120Hz 平滑滚动可调步长/速度/惯性、按应用排除、一键暂停与回调超时自动恢复）；2) 液态玻璃组件全面响应系统无障碍设置（降低透明度 / 增强对比度 / 减弱动态效果）；3) 截图支持多显示器光标所在屏自动识别、PNG/JPEG/HEIC/WebP 四格式导出、1Capture 紧凑深色 16 工具栏与截图翻译；4) 录屏新增 H.264 / HEVC 编码可选与点击 Auto-Zoom；5) 剪贴板新增本地 AES-256-GCM 加密存储（密钥存于本机钥匙串）与系统剪贴板「始终允许」授权引导；6) 解压缩新增防路径穿越 (../绝对路径) 与防解压炸弹安全校验；7) PDF 新增已知密码解密移除密码功能；8) 屏幕使用时间新增近 7 天周视图图表、锁屏/系统睡眠自动暂停计时、默认 45+5 分钟工作休息周期、会议演示自动延后与应用每日时长限额提醒。"
+              --title "Prism ${TAG_NAME} — macOS 26/27 Native 8-Module Pro Suite" \
+              --notes "Prism ${TAG_NAME} 全方位进阶大版本发布（macOS 26+/27 纯原生 Swift 6 + SwiftUI + AppKit 八合一效率套件）：1) 菜单栏与工作台全面革新：升级 4×2 Bento 八模块快捷中心、智能多文件拖拽槽（多图秒合 PDF / 多文件清净打包 ZIP）、主工作台四分组侧边栏实时徽章及 Apple HIG 标准 ⌘, 多标签偏好设置窗；2) 截图与贴图 Pro：接入 Apple 原生 Translation.framework 100% 离线神经翻译、全显示器同步冻帧选区、智能边缘翻转避障工具栏（1Capture 深色紧凑风）、放大镜 (X,Y) 坐标与 C 键四格式色值循环、多图横纵拼接与转 PDF 工作台，以及桌面贴图 8pt 磁吸对齐与实况文本划词；3) 录屏 Pro：升级 2 秒分段防崩溃 .mov 落盘 + <0.2s 无损封装 .mp4、单窗口纯净隔离录制、单应用内录音源过滤、实时音频电平表、摄像头画中画滚轮缩放与零内存峰值磁盘流式 GIF；4) 剪贴板 Pro：升级文本/图片/RTF 全二进制 AES-256-GCM 磁盘加密、复制图片后台静默 Vision OCR 索引检索、动态变量快捷短语库 ({{date}}/{{clipboard}}/{{uuid}}) 与休眠省电轮询；5) 解压缩 Pro：新增全局进度条与随时取消、加密 ZIP 密码解锁与加密打包、勾选局部解压与 .001 分卷识别；6) 看图 Pro：原生 NSScrollView 触控板硬件无级缩放 + 导航小地图、裁剪改尺寸、一键抹除 GPS 隐私 EXIF、批量转换瘦身与双图 A/B 滑动对比；7) 鼠标滚轮 Pro：新增按应用独立倍速/平滑配置、Shift+滚轮横滚、Option+滚轮 3x 飞轮加速与侧键 4/5 映射；8) PDF 与健康 Pro：补齐加密 PDF 顶部解锁横幅与移除密码导出、缩略图拖拽重排插页、一键裁白边、批注签名固化，以及 30 秒低功耗批处理落盘、应用每日时长限额提醒、菜单栏实时倒计时专注番茄钟与本地 CSV/JSON 报表导出；9) 系统生态与一键更新：支持免拖拽一键静默挂载覆盖更新并自动重启、macOS 快捷指令 AppShortcuts、Finder 右键系统服务、prism:// URL Scheme 与中英双语本地化资源目录。"
           fi
 

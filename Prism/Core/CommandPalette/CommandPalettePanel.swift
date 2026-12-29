@@ -92,7 +92,25 @@ public final class CommandPaletteCoordinator {
                 ScreenshotCoordinator.shared.startCapture(mode: .interactiveOCR)
             },
             PrismCommandItem(
-                title: "将剪贴板图片置顶贴图到桌面",
+                title: "框选离线神经截图翻译（图片覆盖 / 双语对照）",
+                subtitle: "截图与贴图",
+                icon: "character.bubble",
+                shortcut: nil,
+                keywords: "translate translation offline language"
+            ) {
+                ScreenshotCoordinator.shared.startCapture(mode: .interactiveTranslate)
+            },
+            PrismCommandItem(
+                title: "多图横纵拼接与合成多页 PDF 工作台",
+                subtitle: "截图与贴图",
+                icon: "rectangle.split.2x1",
+                shortcut: nil,
+                keywords: "stitch combine long image pdf"
+            ) {
+                ScreenshotCoordinator.shared.presentStitchStudioFromFilePicker()
+            },
+            PrismCommandItem(
+                title: "将剪贴板图片或文本置顶贴图到桌面",
                 subtitle: "截图与贴图",
                 icon: "pin.fill",
                 shortcut: nil,
@@ -101,7 +119,7 @@ public final class CommandPaletteCoordinator {
                 PinnedImageManager.shared.pinCurrentClipboardImage()
             },
             PrismCommandItem(
-                title: ScreenRecorderEngine.shared.isRecording ? "停止当前高清录屏" : "开始全屏高清录屏 (MP4 / GIF)",
+                title: ScreenRecorderEngine.shared.isRecording ? "停止当前高清录屏" : "开始全屏高清录屏 (防崩溃分段 MP4 / GIF)",
                 subtitle: "高清录屏",
                 icon: ScreenRecorderEngine.shared.isRecording ? "stop.circle.fill" : "record.circle",
                 shortcut: hotkeys.binding(for: .toggleRecorder).displayString,
@@ -110,11 +128,20 @@ public final class CommandPaletteCoordinator {
                 ScreenRecorderEngine.shared.toggleRecording()
             },
             PrismCommandItem(
-                title: "打开剪贴板历史中心",
+                title: "单窗口纯净隔离录制（剔除桌面杂项与弹窗）",
+                subtitle: "高清录屏",
+                icon: "macwindow.badge.plus",
+                shortcut: nil,
+                keywords: "window isolate record clean"
+            ) {
+                ScreenRecorderEngine.shared.presentWindowPickerAndRecord()
+            },
+            PrismCommandItem(
+                title: "打开剪贴板历史中心与快捷短语库",
                 subtitle: "剪贴板",
                 icon: "doc.on.clipboard",
                 shortcut: hotkeys.binding(for: .toggleClipboard).displayString,
-                keywords: "clipboard history paste"
+                keywords: "clipboard history paste snippets ocr"
             ) {
                 ClipboardService.shared.toggleQuickPanel()
             },
@@ -128,40 +155,63 @@ public final class CommandPaletteCoordinator {
                 ClipboardService.shared.pasteNextFromStack()
             },
             PrismCommandItem(
-                title: "打开免解压压缩包浏览器",
+                title: "打开免解压压缩包浏览器与加密 ZIP 打包",
                 subtitle: "解压缩",
                 icon: "doc.zipper",
                 shortcut: nil,
-                keywords: "archive zip rar 7z extract"
+                keywords: "archive zip rar 7z extract password"
             ) {
                 ArchiveCoordinator.shared.openBrowserWindow()
             },
             PrismCommandItem(
-                title: "打开极速 HDR 看图器",
+                title: "打开极速 HDR 看图器（支持 A/B 对比与批量转换）",
                 subtitle: "看图工具",
                 icon: "photo.on.rectangle.angled",
                 shortcut: nil,
-                keywords: "image viewer hdr live text"
+                keywords: "image viewer hdr live text batch compare exif"
             ) {
                 ImageViewerCoordinator.shared.openImage()
             },
             PrismCommandItem(
-                title: "鼠标滚轮增强（方向反转 / 120Hz 平滑滚动）",
+                title: "暂停 / 恢复外接鼠标滚轮与侧键增强",
                 subtitle: "鼠标滚轮增强",
                 icon: "computermouse.fill",
                 shortcut: nil,
-                keywords: "mouse scroll wheel smooth mos reverse"
+                keywords: "mouse scroll wheel smooth mos reverse toggle"
+            ) {
+                if !PrismSettings.shared.isMouseScrollEnabled {
+                    PrismSettings.shared.isMouseScrollEnabled = true
+                    MouseScrollEngine.shared.isTemporarilyPaused = false
+                } else {
+                    MouseScrollEngine.shared.isTemporarilyPaused.toggle()
+                }
+            },
+            PrismCommandItem(
+                title: "打开鼠标滚轮按应用调速与侧键设置",
+                subtitle: "鼠标滚轮增强",
+                icon: "slider.horizontal.below.rectangle",
+                shortcut: nil,
+                keywords: "mouse scroll profile speed side button"
             ) {
                 self.onOpenWorkspaceSection?(.mouseScroll)
             },
             PrismCommandItem(
-                title: "打开原生 PDF 阅读与工具箱",
+                title: "打开原生 PDF 阅读、解密、裁白边与工具箱",
                 subtitle: "PDF 工具箱",
                 icon: "doc.richtext",
                 shortcut: nil,
-                keywords: "pdf reader merge split compress sign ocr"
+                keywords: "pdf reader merge split compress sign ocr unlock crop flatten"
             ) {
                 PDFToolkitCoordinator.shared.openDocument()
+            },
+            PrismCommandItem(
+                title: WellnessCoordinator.shared.isPomodoroActive ? "结束当前专注番茄钟" : "开启专注番茄钟（菜单栏实时倒计时）",
+                subtitle: "屏幕时间与护眼",
+                icon: "timer",
+                shortcut: nil,
+                keywords: "pomodoro focus timer menu bar"
+            ) {
+                WellnessCoordinator.shared.toggleFocusPomodoro()
             },
             PrismCommandItem(
                 title: "立即进入护眼休息模式 (20-20-20)",
@@ -173,11 +223,11 @@ public final class CommandPaletteCoordinator {
                 WellnessCoordinator.shared.triggerBreakNow(kind: .micro)
             },
             PrismCommandItem(
-                title: "查看今日屏幕使用时间统计",
+                title: "查看今日屏幕使用时间与每日应用限额",
                 subtitle: "屏幕时间与护眼",
                 icon: "chart.bar.xaxis",
                 shortcut: nil,
-                keywords: "screen time stats dashboard"
+                keywords: "screen time stats dashboard limit export"
             ) {
                 self.onOpenWorkspaceSection?(.wellness)
             },

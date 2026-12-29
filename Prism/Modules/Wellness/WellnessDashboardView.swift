@@ -1,7 +1,8 @@
 import Charts
 import SwiftUI
 
-/// Native `Swift Charts` Screen Time Analytics & Eye-Care Break Schedule Dashboard.
+/// Native `Swift Charts` Screen Time Analytics, Per-App Daily Time Limit Manager,
+/// Focus Pomodoro Controller & Eye-Care Break Schedule Dashboard.
 public struct WellnessDashboardView: View {
     private let wellness = WellnessCoordinator.shared
     @Bindable private var settings = PrismSettings.shared
@@ -19,8 +20,10 @@ public struct WellnessDashboardView: View {
 
     public var body: some View {
         ScrollView {
-            VStack(alignment: .leading, spacing: 20) {
+            VStack(alignment: .leading, spacing: 18) {
                 topSummaryCards
+
+                pomodoroAndExportBar
 
                 HStack(alignment: .top, spacing: 16) {
                     hourlyChartCard
@@ -28,7 +31,7 @@ public struct WellnessDashboardView: View {
                 }
 
                 HStack(alignment: .top, spacing: 16) {
-                    appRankingCard
+                    appRankingAndLimitsCard
                     breakRuleConfigCard
                 }
             }
@@ -41,11 +44,11 @@ public struct WellnessDashboardView: View {
     }
 
     private var topSummaryCards: some View {
-        HStack(spacing: 16) {
+        HStack(spacing: 14) {
             metricCard(
                 title: "今日活跃用屏",
                 value: WellnessCoordinator.formatDuration(wellness.todayTotalSeconds),
-                subtitle: "100% 本地离线统计 · 空闲/锁屏/睡眠自动暂停",
+                subtitle: "30 秒低功耗批处理落盘 · 锁屏休眠自动停表",
                 icon: "desktopcomputer",
                 tint: .cyan
             )
@@ -59,13 +62,59 @@ public struct WellnessDashboardView: View {
             )
 
             metricCard(
-                title: "下次长休息放松",
+                title: "下次 45+5 长休息",
                 value: String(format: "%02d:%02d", wellness.secondsUntilNextMacroBreak / 60, wellness.secondsUntilNextMacroBreak % 60),
                 subtitle: "录屏与全屏会议演示时自动顺延",
                 icon: "figure.walk",
                 tint: .indigo
             )
         }
+    }
+
+    private var pomodoroAndExportBar: some View {
+        HStack(spacing: 14) {
+            Image(systemName: wellness.isPomodoroActive ? "flame.fill" : "timer")
+                .font(.title2)
+                .foregroundStyle(wellness.isPomodoroActive ? .orange : .cyan)
+
+            VStack(alignment: .leading, spacing: 2) {
+                Text(
+                    wellness.isPomodoroActive
+                        ? "专注番茄钟进行中：\(String(format: "%02d:%02d", wellness.pomodoroRemainingSeconds / 60, wellness.pomodoroRemainingSeconds % 60))（已在顶部菜单栏实时显示）"
+                        : "专注番茄钟（开启后在 macOS 顶部菜单栏显示实时倒计时）"
+                )
+                .font(.subheadline.weight(.semibold))
+                Text("今日已完成 \(wellness.completedPomodorosToday) 个番茄钟 · 专注结束后自动衔接放松长休息")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+
+            Spacer()
+
+            if !wellness.isPomodoroActive {
+                Stepper("时长 \(settings.pomodoroDurationMinutes)m", value: $settings.pomodoroDurationMinutes, in: 10...90, step: 5)
+                    .font(.caption.monospacedDigit())
+                    .frame(width: 125)
+            }
+
+            Button(wellness.isPomodoroActive ? "结束番茄钟" : "开启专注番茄钟") {
+                wellness.toggleFocusPomodoro()
+            }
+            .buttonStyle(.glassProminent)
+            .tint(wellness.isPomodoroActive ? .orange : .accentColor)
+
+            Menu("导出本地报表") {
+                Button("导出 CSV 报表...") {
+                    wellness.exportUsageReport(format: .csv)
+                }
+                Button("导出 JSON 报表...") {
+                    wellness.exportUsageReport(format: .json)
+                }
+            }
+            .controlSize(.small)
+        }
+        .padding(16)
+        .prismGlassCard(cornerRadius: 18)
     }
 
     private func metricCard(title: String, value: String, subtitle: String, icon: String, tint: Color) -> some View {
@@ -111,7 +160,7 @@ public struct WellnessDashboardView: View {
                     .foregroundStyle(Color.indigo.gradient)
                     .cornerRadius(5)
                 }
-                .frame(height: 190)
+                .frame(height: 185)
             } else {
                 Chart(wellness.todayHourly) { bucket in
                     BarMark(
@@ -121,7 +170,7 @@ public struct WellnessDashboardView: View {
                     .foregroundStyle(Color.cyan.gradient)
                     .cornerRadius(4)
                 }
-                .frame(height: 190)
+                .frame(height: 185)
             }
         }
         .padding(16)
@@ -136,7 +185,7 @@ public struct WellnessDashboardView: View {
 
             if categoryBreakdown.isEmpty {
                 ContentUnavailableView("暂无今日统计", systemImage: "chart.pie")
-                    .frame(height: 190)
+                    .frame(height: 185)
             } else {
                 Chart(categoryBreakdown, id: \.category) { item in
                     SectorMark(
@@ -147,7 +196,7 @@ public struct WellnessDashboardView: View {
                     .foregroundStyle(by: .value("类别", item.category))
                     .cornerRadius(4)
                 }
-                .frame(height: 190)
+                .frame(height: 185)
             }
         }
         .padding(16)
@@ -155,30 +204,66 @@ public struct WellnessDashboardView: View {
         .prismGlassCard(cornerRadius: 18)
     }
 
-    private var appRankingCard: some View {
+    // MARK: - Per-App Ranking & Daily Time Limit Controls
+
+    private var appRankingAndLimitsCard: some View {
         VStack(alignment: .leading, spacing: 10) {
-            Text("活跃应用排行")
-                .font(.headline)
+            HStack {
+                Text("活跃应用排行与每日时长限额提醒")
+                    .font(.headline)
+                Spacer()
+                Text("达限时自动发送系统通知")
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+            }
 
             if wellness.todayApps.isEmpty {
-                Text("开始日常使用 Mac 后，此处将实时累积各应用活跃时长。")
+                Text("开始日常使用 Mac 后，此处将实时累积各应用活跃时长，并支持按应用单独设置每日时长上限。")
                     .font(.caption)
                     .foregroundStyle(.secondary)
                     .padding(.vertical, 20)
             } else {
-                ForEach(wellness.todayApps.prefix(8)) { app in
-                    HStack {
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text(app.appName)
-                                .font(.subheadline.weight(.medium))
-                            Text(app.category)
-                                .font(.caption2)
-                                .foregroundStyle(.secondary)
+                ForEach(wellness.todayApps.prefix(10)) { app in
+                    let limitMins = settings.appDailyLimitMinutes[app.bundleID] ?? 0
+                    let usedMins = app.totalSeconds / 60.0
+                    let ratio = limitMins > 0 ? min(usedMins / Double(limitMins), 1.0) : 0.0
+
+                    VStack(alignment: .leading, spacing: 4) {
+                        HStack(spacing: 8) {
+                            VStack(alignment: .leading, spacing: 1) {
+                                Text(app.appName)
+                                    .font(.subheadline.weight(.medium))
+                                Text(app.category)
+                                    .font(.caption2)
+                                    .foregroundStyle(.secondary)
+                            }
+
+                            Spacer()
+
+                            Text(WellnessCoordinator.formatDuration(app.totalSeconds))
+                                .font(.caption.monospacedDigit())
+                                .foregroundStyle(ratio >= 1.0 ? .orange : .secondary)
+
+                            Menu(limitMins > 0 ? "限额 \(limitMins)m" : "设限额") {
+                                Button("不限制") {
+                                    settings.appDailyLimitMinutes.removeValue(forKey: app.bundleID)
+                                }
+                                Divider()
+                                ForEach([15, 30, 60, 90, 120, 180, 240], id: \.self) { mins in
+                                    Button("每日上限 \(mins) 分钟") {
+                                        settings.appDailyLimitMinutes[app.bundleID] = mins
+                                        Task { _ = await PermissionsCenter.shared.requestNotificationsExplicitly() }
+                                    }
+                                }
+                            }
+                            .controlSize(.mini)
+                            .frame(width: 82)
                         }
-                        Spacer()
-                        Text(WellnessCoordinator.formatDuration(app.totalSeconds))
-                            .font(.caption.monospacedDigit())
-                            .foregroundStyle(.secondary)
+
+                        if limitMins > 0 {
+                            ProgressView(value: ratio)
+                                .tint(ratio >= 1.0 ? .orange : .cyan)
+                        }
                     }
                     .padding(.vertical, 4)
                 }
@@ -195,7 +280,7 @@ public struct WellnessDashboardView: View {
                 .font(.headline)
 
             Stepper(
-                "微休息间隔：每 \(settings.microBreakIntervalMinutes) 分钟",
+                "20-20-20 护眼间隔：每 \(settings.microBreakIntervalMinutes) 分钟",
                 value: $settings.microBreakIntervalMinutes,
                 in: 5...90,
                 step: 5
@@ -205,14 +290,14 @@ public struct WellnessDashboardView: View {
             }
 
             Stepper(
-                "微休息时长：\(settings.microBreakDurationSeconds) 秒",
+                "护眼微休息时长：\(settings.microBreakDurationSeconds) 秒",
                 value: $settings.microBreakDurationSeconds,
                 in: 10...120,
                 step: 5
             )
 
             Stepper(
-                "长休息间隔：每 \(settings.macroBreakIntervalMinutes) 分钟",
+                "长休息周期：每 \(settings.macroBreakIntervalMinutes) 分钟",
                 value: $settings.macroBreakIntervalMinutes,
                 in: 25...180,
                 step: 5
@@ -222,22 +307,25 @@ public struct WellnessDashboardView: View {
             }
 
             Stepper(
-                "长休息时长：\(settings.macroBreakDurationMinutes) 分钟",
+                "长休息放松时长：\(settings.macroBreakDurationMinutes) 分钟",
                 value: $settings.macroBreakDurationMinutes,
                 in: 1...20
             )
 
-            Toggle("严格自律模式（休息期间隐藏跳过按钮）", isOn: $settings.strictBreakMode)
+            Toggle("会议、录屏与全屏演示时自动顺延休息", isOn: $settings.autoDeferBreaksDuringMeetings)
+                .font(.subheadline)
+
+            Toggle("严格自律模式（休息遮罩隐藏跳过按钮）", isOn: $settings.strictBreakMode)
                 .font(.subheadline)
 
             GlassEffectContainer(spacing: 10) {
                 HStack(spacing: 10) {
-                    Button("立即体验微休息") {
+                    Button("立即微休息") {
                         wellness.triggerBreakNow(kind: .micro)
                     }
                     .buttonStyle(.glassProminent)
 
-                    Button("立即体验长休息") {
+                    Button("立即长休息") {
                         wellness.triggerBreakNow(kind: .macro)
                     }
                     .buttonStyle(.glass)

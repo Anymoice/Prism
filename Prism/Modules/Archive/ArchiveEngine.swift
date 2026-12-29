@@ -1,5 +1,6 @@
 import AppleArchive
 import Foundation
+import Observation
 import System
 
 public struct ArchiveEntryNode: Identifiable, Sendable, Hashable {
@@ -11,11 +12,83 @@ public struct ArchiveEntryNode: Identifiable, Sendable, Hashable {
     public var children: [ArchiveEntryNode]?
 }
 
-/// Native macOS 26+ Archive Inspection, Smart Anti-Scatter Extraction, GBK Filename Repair,
-/// and Clean Compression Engine powered by `AppleArchive` + macOS system `libarchive` (`bsdtar` / `ditto`).
+/// Thread-safe cancellation & active `Process` handle for long-running archive jobs.
+public final class ArchiveCancellationToken: @unchecked Sendable {
+    private let lock = NSLock()
+    private var activeProcess: Process?
+    public private(set) var isCancelled: Bool = false
+
+    public init() {}
+
+    public func bind(_ process: Process) {
+        let shouldTerminate = lock.withLock { () -> Bool in
+            if isCancelled { return true }
+            activeProcess = process
+            return false
+        }
+        if shouldTerminate, process.isRunning {
+            process.terminate()
+        }
+    }
+
+    public func cancel() {
+        let proc = lock.withLock { () -> Process? in
+            isCancelled = true
+            return activeProcess
+        }
+        if let proc, proc.isRunning {
+            proc.terminate()
+        }
+    }
+}
+
+/// Observable progress & cancellation coordinator shared between `MenuBarHubView`, `PrismWorkspaceView`, and `ArchiveWorkspaceView`.
+@MainActor
+@Observable
+public final class ArchiveJobProgress {
+    public static let shared = ArchiveJobProgress()
+
+    public private(set) var isRunning: Bool = false
+    public private(set) var fractionCompleted: Double = 0.0
+    public private(set) var statusText: String = ""
+    private var activeToken: ArchiveCancellationToken?
+
+    private init() {}
+
+    public func beginJob(title: String) -> ArchiveCancellationToken {
+        let token = ArchiveCancellationToken()
+        activeToken = token
+        isRunning = true
+        fractionCompleted = 0.05
+        statusText = title
+        return token
+    }
+
+    public func update(fraction: Double, text: String? = nil) {
+        fractionCompleted = min(max(fraction, 0.0), 1.0)
+        if let text { statusText = text }
+    }
+
+    public func finishJob(finalText: String = "") {
+        isRunning = false
+        fractionCompleted = 1.0
+        statusText = finalText
+        activeToken = nil
+    }
+
+    public func cancelCurrentJob() {
+        activeToken?.cancel()
+        isRunning = false
+        statusText = "已取消归档任务"
+        activeToken = nil
+    }
+}
+
+/// Native macOS 26+ Archive Inspection, Smart Anti-Scatter Extraction, Password-Protected ZIP Unlock & Create,
+/// Selective Entry Extraction, Multi-Part `.001` Volume Reassembly, GBK Filename Repair, and Security Guard.
 public enum ArchiveEngine {
     public enum ArchiveFormat: String, CaseIterable, Identifiable, Sendable {
-        case zip = "ZIP (通用跨平台)"
+        case zip = "ZIP (通用 / 支持密码加密)"
         case tarGz = "TAR.GZ"
         case aar = "AAR (Apple 原生极速归档)"
 
@@ -30,8 +103,11 @@ public enum ArchiveEngine {
         }
     }
 
-    public enum EngineError: LocalizedError {
+    public enum EngineError: LocalizedError, Equatable {
         case unsupportedOrCorrupted(String)
+        case passwordRequired
+        case wrongPassword
+        case cancelled
         case extractionFailed(String)
         case compressionFailed(String)
         case securityViolation(String)
@@ -39,6 +115,9 @@ public enum ArchiveEngine {
         public var errorDescription: String? {
             switch self {
             case .unsupportedOrCorrupted(let msg): return "无法读取压缩包：\(msg)"
+            case .passwordRequired: return "此压缩包受密码保护，请输入密码解锁"
+            case .wrongPassword: return "压缩包密码错误，请重新输入"
+            case .cancelled: return "操作已取消"
             case .extractionFailed(let msg): return "解压失败：\(msg)"
             case .compressionFailed(let msg): return "压缩打包失败：\(msg)"
             case .securityViolation(let msg): return "安全拦截：\(msg)"
@@ -52,7 +131,6 @@ public enum ArchiveEngine {
     public static let maxAllowedUncompressedBytes: Int64 = 20 * 1024 * 1024 * 1024 // 20 GB
     public static let maxSafeCompressionRatio: Double = 120.0
 
-    /// Validates archive entries against path traversal (`..` or absolute paths) and zip bombs.
     public static func validateEntriesSecurity(
         entries: [(path: String, size: Int64, isDir: Bool)],
         compressedArchiveBytes: Int64
@@ -85,138 +163,375 @@ public enum ArchiveEngine {
         }
     }
 
+    // MARK: - Multi-Part Split Volume Detection (`.001`, `.002`, ...)
+
+    /// Detects `.001` / `.002` numeric split archive volumes in the same directory.
+    public static func detectNumericSplitVolumes(for url: URL) -> [URL] {
+        let ext = url.pathExtension
+        guard ext.count == 3, ext.allSatisfy(\.isNumber) else { return [] }
+        let stem = url.deletingPathExtension().lastPathComponent
+        let dir = url.deletingLastPathComponent()
+        var parts: [URL] = []
+        for idx in 1...999 {
+            let candidate = dir.appendingPathComponent(String(format: "%@.%03d", stem, idx))
+            if FileManager.default.fileExists(atPath: candidate.path) {
+                parts.append(candidate)
+            } else if idx > 1 {
+                break
+            }
+        }
+        return parts.count >= 2 ? parts : []
+    }
+
+    private static func resolveWorkingArchiveURL(
+        for url: URL,
+        token: ArchiveCancellationToken?
+    ) throws -> (workingURL: URL, isTemporaryCombined: Bool) {
+        let parts = detectNumericSplitVolumes(for: url)
+        guard parts.count >= 2 else { return (url, false) }
+
+        let stem = url.deletingPathExtension().lastPathComponent
+        let combined = URL(fileURLWithPath: NSTemporaryDirectory())
+            .appendingPathComponent("PrismCombined-\(UUID().uuidString.prefix(8))-\(stem)")
+        FileManager.default.createFile(atPath: combined.path, contents: nil)
+        guard let outHandle = try? FileHandle(forWritingTo: combined) else {
+            return (url, false)
+        }
+        defer { try? outHandle.close() }
+
+        for part in parts {
+            if token?.isCancelled == true {
+                try? FileManager.default.removeItem(at: combined)
+                throw EngineError.cancelled
+            }
+            guard let inHandle = try? FileHandle(forReadingFrom: part) else { continue }
+            defer { try? inHandle.close() }
+            while autoreleasepool(invoking: {
+                let chunk = (try? inHandle.read(upToCount: 4 * 1024 * 1024)) ?? nil
+                if let chunk, !chunk.isEmpty {
+                    try? outHandle.write(contentsOf: chunk)
+                    return true
+                }
+                return false
+            }) {}
+        }
+        return (combined, true)
+    }
+
+    // MARK: - Encrypted ZIP / Archive Inspection
+
+    public static func isArchiveEncrypted(_ archiveURL: URL) -> Bool {
+        if archiveURL.pathExtension.lowercased() == "zip" {
+            // Info-ZIP `zipinfo -l` marks encrypted entries with an uppercase 'T' or 'B' in the 5th column (e.g. "Bx" or "Tx")
+            if let out = try? runProcess(executable: "/usr/bin/zipinfo", arguments: ["-l", archiveURL.path]) {
+                for line in out.split(whereSeparator: \.isNewline) {
+                    let s = String(line).trimmingCharacters(in: .whitespaces)
+                    guard s.hasPrefix("-") || s.hasPrefix("d") else { continue }
+                    let cols = s.split(whereSeparator: \.isWhitespace)
+                    if cols.count >= 5 {
+                        let attr = String(cols[4])
+                        if attr.contains("T") || attr.contains("B") {
+                            return true
+                        }
+                    }
+                }
+            }
+        }
+        return false
+    }
+
     // MARK: - Zero-Extract Tree Listing
 
     public static func listEntries(in archiveURL: URL) async throws -> [ArchiveEntryNode] {
         try await Task.detached(priority: .userInitiated) {
-            if archiveURL.pathExtension.lowercased() == "aar" {
-                return try listAppleArchiveEntries(in: archiveURL)
+            let (workingURL, isTemp) = try resolveWorkingArchiveURL(for: archiveURL, token: nil)
+            defer { if isTemp { try? FileManager.default.removeItem(at: workingURL) } }
+
+            if workingURL.pathExtension.lowercased() == "aar" {
+                return try listAppleArchiveEntries(in: workingURL)
             }
             let output = try runProcess(
                 executable: "/usr/bin/tar",
-                arguments: ["-tvf", archiveURL.path]
+                arguments: ["-tvf", workingURL.path]
             )
             let rawItems = parseTarVerboseListing(output)
             return buildHierarchy(from: rawItems)
         }.value
     }
 
-    // MARK: - Smart Anti-Scatter Extraction
+    // MARK: - Smart Anti-Scatter Extraction (With Progress, Cancel & Password Support)
 
-    /// Inspects root entries before extracting:
-    /// - Validates against path traversal (`..` / absolute paths) & zip bombs first.
-    /// - If the archive contains a single root directory, extracts directly without double-folder nesting.
-    /// - If the archive contains multiple loose files at root, creates a clean folder named after the archive.
     public static func extractSmartly(
         archiveURL: URL,
         destinationParent: URL? = nil,
         password: String? = nil
     ) async throws -> URL {
-        try await Task.detached(priority: .userInitiated) {
-            let parent = destinationParent ?? archiveURL.deletingLastPathComponent()
-            let baseName = archiveBaseName(for: archiveURL)
+        let token = await ArchiveJobProgress.shared.beginJob(title: "正在解压 \(archiveURL.lastPathComponent)...")
+        do {
+            let result = try await Task.detached(priority: .userInitiated) {
+                let (workingURL, isTemp) = try resolveWorkingArchiveURL(for: archiveURL, token: token)
+                defer { if isTemp { try? FileManager.default.removeItem(at: workingURL) } }
 
-            if archiveURL.pathExtension.lowercased() == "aar" {
-                let targetDir = uniqueDestinationURL(in: parent, preferredName: baseName)
-                try FileManager.default.createDirectory(at: targetDir, withIntermediateDirectories: true)
-                try extractAppleArchive(from: archiveURL, to: targetDir)
-                return targetDir
-            }
+                let parent = destinationParent ?? archiveURL.deletingLastPathComponent()
+                let baseName = archiveBaseName(for: workingURL)
 
-            let verboseOut = (try? runProcess(executable: "/usr/bin/tar", arguments: ["-tvf", archiveURL.path])) ?? ""
-            let parsedEntries = parseTarVerboseListing(verboseOut)
-            let compressedSize = (try? FileManager.default.attributesOfItem(atPath: archiveURL.path)[.size] as? Int64) ?? 0
-            try validateEntriesSecurity(entries: parsedEntries, compressedArchiveBytes: compressedSize)
+                if workingURL.pathExtension.lowercased() == "aar" {
+                    let targetDir = uniqueDestinationURL(in: parent, preferredName: baseName)
+                    try FileManager.default.createDirectory(at: targetDir, withIntermediateDirectories: true)
+                    try extractAppleArchive(from: workingURL, to: targetDir)
+                    return targetDir
+                }
 
-            let topLevelNames = Set(
-                parsedEntries
-                    .map { $0.path.trimmingCharacters(in: CharacterSet(charactersIn: "/")) }
-                    .filter { !$0.isEmpty && !$0.hasPrefix("__MACOSX") && $0 != ".DS_Store" }
-                    .compactMap { $0.split(separator: "/").first.map(String.init) }
-            )
+                if isArchiveEncrypted(workingURL) && (password == nil || password?.isEmpty == true) {
+                    throw EngineError.passwordRequired
+                }
 
-            let extractTarget: URL
-            let singleRootName = topLevelNames.count == 1 ? topLevelNames.first : nil
+                let verboseOut = (try? runProcess(executable: "/usr/bin/tar", arguments: ["-tvf", workingURL.path], token: token)) ?? ""
+                let parsedEntries = parseTarVerboseListing(verboseOut)
+                let compressedSize = (try? FileManager.default.attributesOfItem(atPath: workingURL.path)[.size] as? Int64) ?? 0
+                try validateEntriesSecurity(entries: parsedEntries, compressedArchiveBytes: compressedSize)
+                let totalEntries = max(parsedEntries.count, 1)
 
-            if let singleRootName {
-                let candidate = parent.appendingPathComponent(singleRootName)
-                if FileManager.default.fileExists(atPath: candidate.path) {
+                let topLevelNames = Set(
+                    parsedEntries
+                        .map { $0.path.trimmingCharacters(in: CharacterSet(charactersIn: "/")) }
+                        .filter { !$0.isEmpty && !$0.hasPrefix("__MACOSX") && $0 != ".DS_Store" }
+                        .compactMap { $0.split(separator: "/").first.map(String.init) }
+                )
+
+                let extractTarget: URL
+                let singleRootName = topLevelNames.count == 1 ? topLevelNames.first : nil
+
+                if let singleRootName {
+                    let candidate = parent.appendingPathComponent(singleRootName)
+                    if FileManager.default.fileExists(atPath: candidate.path) {
+                        extractTarget = uniqueDestinationURL(in: parent, preferredName: baseName)
+                        try FileManager.default.createDirectory(at: extractTarget, withIntermediateDirectories: true)
+                    } else {
+                        extractTarget = parent
+                    }
+                } else {
                     extractTarget = uniqueDestinationURL(in: parent, preferredName: baseName)
                     try FileManager.default.createDirectory(at: extractTarget, withIntermediateDirectories: true)
-                } else {
-                    extractTarget = parent
                 }
-            } else {
-                extractTarget = uniqueDestinationURL(in: parent, preferredName: baseName)
-                try FileManager.default.createDirectory(at: extractTarget, withIntermediateDirectories: true)
-            }
 
-            let args: [String] = ["-xf", archiveURL.path, "-C", extractTarget.path]
-            if let password, !password.isEmpty {
-                _ = password
-            }
-            _ = try runProcess(executable: "/usr/bin/tar", arguments: args)
+                try executeExtraction(
+                    workingURL: workingURL,
+                    extractTarget: extractTarget,
+                    selectedPaths: nil,
+                    password: password,
+                    totalExpectedEntries: totalEntries,
+                    token: token
+                )
 
-            let finalResultURL: URL
-            if let singleRootName, extractTarget == parent {
-                finalResultURL = parent.appendingPathComponent(singleRootName)
-            } else {
-                finalResultURL = extractTarget
-            }
+                let finalResultURL: URL
+                if let singleRootName, extractTarget == parent {
+                    finalResultURL = parent.appendingPathComponent(singleRootName)
+                } else {
+                    finalResultURL = extractTarget
+                }
 
-            repairGarbledFilenamesIfNeeded(under: finalResultURL)
-            return finalResultURL
-        }.value
+                repairGarbledFilenamesIfNeeded(under: finalResultURL)
+                return finalResultURL
+            }.value
+            await ArchiveJobProgress.shared.finishJob(finalText: "已解压 \(result.lastPathComponent)")
+            return result
+        } catch {
+            await ArchiveJobProgress.shared.finishJob()
+            throw error
+        }
+    }
+
+    // MARK: - Selective Multi-Entry Extraction
+
+    public static func extractSelectedEntries(
+        archiveURL: URL,
+        entryPaths: [String],
+        destinationDir: URL,
+        password: String? = nil
+    ) async throws -> URL {
+        guard !entryPaths.isEmpty else { return destinationDir }
+        let token = await ArchiveJobProgress.shared.beginJob(title: "正在局部解压 \(entryPaths.count) 项...")
+        do {
+            let out = try await Task.detached(priority: .userInitiated) {
+                let (workingURL, isTemp) = try resolveWorkingArchiveURL(for: archiveURL, token: token)
+                defer { if isTemp { try? FileManager.default.removeItem(at: workingURL) } }
+
+                if isArchiveEncrypted(workingURL) && (password == nil || password?.isEmpty == true) {
+                    throw EngineError.passwordRequired
+                }
+                let pseudoEntries = entryPaths.map { (path: $0, size: Int64(0), isDir: false) }
+                try validateEntriesSecurity(entries: pseudoEntries, compressedArchiveBytes: 0)
+                try FileManager.default.createDirectory(at: destinationDir, withIntermediateDirectories: true)
+
+                try executeExtraction(
+                    workingURL: workingURL,
+                    extractTarget: destinationDir,
+                    selectedPaths: entryPaths,
+                    password: password,
+                    totalExpectedEntries: max(entryPaths.count, 1),
+                    token: token
+                )
+                repairGarbledFilenamesIfNeeded(under: destinationDir)
+                return destinationDir
+            }.value
+            await ArchiveJobProgress.shared.finishJob(finalText: "已局部解压 \(entryPaths.count) 项")
+            return out
+        } catch {
+            await ArchiveJobProgress.shared.finishJob()
+            throw error
+        }
+    }
+
+    private static func executeExtraction(
+        workingURL: URL,
+        extractTarget: URL,
+        selectedPaths: [String]?,
+        password: String?,
+        totalExpectedEntries: Int,
+        token: ArchiveCancellationToken
+    ) throws {
+        if let pwd = password, !pwd.isEmpty, workingURL.pathExtension.lowercased() == "zip" {
+            var args = ["-o", "-P", pwd, workingURL.path]
+            if let selectedPaths, !selectedPaths.isEmpty {
+                args.append(contentsOf: selectedPaths)
+            }
+            args.append(contentsOf: ["-d", extractTarget.path])
+            do {
+                _ = try runStreamingProcess(
+                    executable: "/usr/bin/unzip",
+                    arguments: args,
+                    totalLinesEstimate: totalExpectedEntries,
+                    token: token
+                )
+            } catch let EngineError.extractionFailed(msg) {
+                if msg.localizedCaseInsensitiveContains("incorrect password") || msg.localizedCaseInsensitiveContains("password") {
+                    throw EngineError.wrongPassword
+                }
+                throw EngineError.extractionFailed(msg)
+            }
+        } else {
+            var args = ["-xvf", workingURL.path, "-C", extractTarget.path]
+            if let selectedPaths, !selectedPaths.isEmpty {
+                args.append(contentsOf: selectedPaths)
+            }
+            do {
+                _ = try runStreamingProcess(
+                    executable: "/usr/bin/tar",
+                    arguments: args,
+                    totalLinesEstimate: totalExpectedEntries,
+                    token: token
+                )
+            } catch let EngineError.extractionFailed(msg) {
+                let lower = msg.lowercased()
+                if lower.contains("passphrase") || lower.contains("encrypted") || lower.contains("password") {
+                    throw (password?.isEmpty == false) ? EngineError.wrongPassword : EngineError.passwordRequired
+                }
+                throw EngineError.extractionFailed(msg)
+            }
+        }
     }
 
     // MARK: - Single Entry On-Demand Extraction (For Direct Preview in Prism)
 
     public static func extractSingleEntry(
         archiveURL: URL,
-        entryPath: String
+        entryPath: String,
+        password: String? = nil
     ) async throws -> URL {
         try await Task.detached(priority: .userInitiated) {
+            let pseudo = [(path: entryPath, size: Int64(0), isDir: false)]
+            try validateEntriesSecurity(entries: pseudo, compressedArchiveBytes: 0)
+
             let scratch = URL(fileURLWithPath: NSTemporaryDirectory())
                 .appendingPathComponent("PrismArchivePreview-\(UUID().uuidString)", isDirectory: true)
             try FileManager.default.createDirectory(at: scratch, withIntermediateDirectories: true)
-            _ = try runProcess(
-                executable: "/usr/bin/tar",
-                arguments: ["-xf", archiveURL.path, "-C", scratch.path, entryPath]
-            )
+
+            if let pwd = password, !pwd.isEmpty, archiveURL.pathExtension.lowercased() == "zip" {
+                _ = try runProcess(
+                    executable: "/usr/bin/unzip",
+                    arguments: ["-o", "-P", pwd, archiveURL.path, entryPath, "-d", scratch.path]
+                )
+            } else {
+                _ = try runProcess(
+                    executable: "/usr/bin/tar",
+                    arguments: ["-xf", archiveURL.path, "-C", scratch.path, entryPath]
+                )
+            }
             return scratch.appendingPathComponent(entryPath)
         }.value
     }
 
-    // MARK: - Clean Compression (Stripping .DS_Store & __MACOSX)
+    // MARK: - Clean & Encrypted Compression (Stripping .DS_Store & __MACOSX)
 
     public static func createCleanArchive(
         sources: [URL],
         destinationURL: URL,
         format: ArchiveFormat,
-        stripMacMetadata: Bool = true
+        stripMacMetadata: Bool = true,
+        password: String? = nil
     ) async throws {
         guard !sources.isEmpty else { return }
-        try await Task.detached(priority: .userInitiated) {
-            switch format {
-            case .aar:
-                guard let first = sources.first else { return }
-                try compressAppleArchive(sourceDirectory: first, destinationURL: destinationURL)
-            case .zip:
-                if sources.count == 1, sources[0].hasDirectoryPath {
-                    var args = ["-c", "-k", "--sequesterRsrc", "--keepParent"]
-                    if stripMacMetadata {
-                        args.removeAll { $0 == "--sequesterRsrc" }
-                        args.append("--norsrc")
+        let token = await ArchiveJobProgress.shared.beginJob(title: "正在打包 \(destinationURL.lastPathComponent)...")
+        do {
+            try await Task.detached(priority: .userInitiated) {
+                try? FileManager.default.removeItem(at: destinationURL)
+                switch format {
+                case .aar:
+                    guard let first = sources.first else { return }
+                    try compressAppleArchive(sourceDirectory: first, destinationURL: destinationURL)
+
+                case .zip:
+                    if let pwd = password, !pwd.isEmpty {
+                        // Password-protected ZIP via system /usr/bin/zip
+                        let parent = sources[0].deletingLastPathComponent()
+                        var args = ["-r", "-q", "-P", pwd, destinationURL.path]
+                        for src in sources {
+                            args.append(src.lastPathComponent)
+                        }
+                        if stripMacMetadata {
+                            args.append(contentsOf: ["-x", "*.DS_Store", "*__MACOSX*", "*/._*", "._*"])
+                        }
+                        _ = try runProcess(
+                            executable: "/usr/bin/zip",
+                            arguments: args,
+                            workingDirectory: parent,
+                            environment: stripMacMetadata ? ["COPYFILE_DISABLE": "1"] : [:],
+                            token: token
+                        )
+                    } else if sources.count == 1, sources[0].hasDirectoryPath {
+                        var args = ["-c", "-k", "--sequesterRsrc", "--keepParent"]
+                        if stripMacMetadata {
+                            args.removeAll { $0 == "--sequesterRsrc" }
+                            args.append("--norsrc")
+                        }
+                        args.append(contentsOf: [sources[0].path, destinationURL.path])
+                        _ = try runProcess(
+                            executable: "/usr/bin/ditto",
+                            arguments: args,
+                            environment: stripMacMetadata ? ["COPYFILE_DISABLE": "1"] : [:],
+                            token: token
+                        )
+                    } else {
+                        let parent = sources[0].deletingLastPathComponent()
+                        var args = ["-a", "-cf", destinationURL.path, "-C", parent.path]
+                        if stripMacMetadata {
+                            args.append(contentsOf: ["--exclude", ".DS_Store", "--exclude", "__MACOSX", "--exclude", "._*"])
+                        }
+                        for src in sources {
+                            args.append(src.lastPathComponent)
+                        }
+                        _ = try runProcess(
+                            executable: "/usr/bin/tar",
+                            arguments: args,
+                            environment: stripMacMetadata ? ["COPYFILE_DISABLE": "1"] : [:],
+                            token: token
+                        )
                     }
-                    args.append(contentsOf: [sources[0].path, destinationURL.path])
-                    _ = try runProcess(
-                        executable: "/usr/bin/ditto",
-                        arguments: args,
-                        environment: stripMacMetadata ? ["COPYFILE_DISABLE": "1"] : [:]
-                    )
-                } else {
+
+                case .tarGz:
                     let parent = sources[0].deletingLastPathComponent()
-                    var args = ["-a", "-cf", destinationURL.path, "-C", parent.path]
+                    var args = ["-czf", destinationURL.path, "-C", parent.path]
                     if stripMacMetadata {
                         args.append(contentsOf: ["--exclude", ".DS_Store", "--exclude", "__MACOSX", "--exclude", "._*"])
                     }
@@ -226,25 +541,16 @@ public enum ArchiveEngine {
                     _ = try runProcess(
                         executable: "/usr/bin/tar",
                         arguments: args,
-                        environment: stripMacMetadata ? ["COPYFILE_DISABLE": "1"] : [:]
+                        environment: stripMacMetadata ? ["COPYFILE_DISABLE": "1"] : [:],
+                        token: token
                     )
                 }
-            case .tarGz:
-                let parent = sources[0].deletingLastPathComponent()
-                var args = ["-czf", destinationURL.path, "-C", parent.path]
-                if stripMacMetadata {
-                    args.append(contentsOf: ["--exclude", ".DS_Store", "--exclude", "__MACOSX", "--exclude", "._*"])
-                }
-                for src in sources {
-                    args.append(src.lastPathComponent)
-                }
-                _ = try runProcess(
-                    executable: "/usr/bin/tar",
-                    arguments: args,
-                    environment: stripMacMetadata ? ["COPYFILE_DISABLE": "1"] : [:]
-                )
-            }
-        }.value
+            }.value
+            await ArchiveJobProgress.shared.finishJob(finalText: "已完成打包 \(destinationURL.lastPathComponent)")
+        } catch {
+            await ArchiveJobProgress.shared.finishJob()
+            throw error
+        }
     }
 
     // MARK: - Native AppleArchive (.aar) Streaming Implementation
@@ -352,7 +658,6 @@ public enum ArchiveEngine {
     // MARK: - Helpers & GBK Filename Repair
 
     public static func repairMojibakeFilename(_ garbled: String) -> String? {
-        // Recover raw bytes mistakenly decoded as ISO-8859-1 and reinterpret as GB18030
         guard let rawBytes = garbled.data(using: .isoLatin1) else { return nil }
         if UTF8Validator.isValidUTF8(rawBytes) { return nil }
         let cfEnc = CFStringEncodings.GB_18030_2000
@@ -487,11 +792,17 @@ public enum ArchiveEngine {
     private static func runProcess(
         executable: String,
         arguments: [String],
-        environment: [String: String] = [:]
+        workingDirectory: URL? = nil,
+        environment: [String: String] = [:],
+        token: ArchiveCancellationToken? = nil
     ) throws -> String {
+        if token?.isCancelled == true { throw EngineError.cancelled }
         let proc = Process()
         proc.executableURL = URL(fileURLWithPath: executable)
         proc.arguments = arguments
+        if let workingDirectory {
+            proc.currentDirectoryURL = workingDirectory
+        }
         if !environment.isEmpty {
             var merged = ProcessInfo.processInfo.environment
             for (k, v) in environment { merged[k] = v }
@@ -502,8 +813,10 @@ public enum ArchiveEngine {
         proc.standardOutput = outPipe
         proc.standardError = errPipe
         try proc.run()
+        token?.bind(proc)
         proc.waitUntilExit()
 
+        if token?.isCancelled == true { throw EngineError.cancelled }
         let outData = outPipe.fileHandleForReading.readDataToEndOfFile()
         let errData = errPipe.fileHandleForReading.readDataToEndOfFile()
         if proc.terminationStatus != 0 {
@@ -511,5 +824,79 @@ public enum ArchiveEngine {
             throw EngineError.extractionFailed(errText)
         }
         return String(data: outData, encoding: .utf8) ?? String(data: outData, encoding: .isoLatin1) ?? ""
+    }
+
+    private final class StreamProgressAccumulator: @unchecked Sendable {
+        private let lock = NSLock()
+        private var processedLines: Int = 0
+        private var errChunks = Data()
+        private let totalEstimate: Int
+
+        init(totalEstimate: Int) {
+            self.totalEstimate = max(totalEstimate, 1)
+        }
+
+        func record(data: Data, isError: Bool) -> Double? {
+            guard !data.isEmpty else { return nil }
+            let newlines = data.reduce(0) { $1 == 0x0A ? $0 + 1 : $0 }
+            return lock.withLock {
+                if isError { errChunks.append(data) }
+                processedLines += max(newlines, 1)
+                return min(0.1 + 0.85 * (Double(processedLines) / Double(totalEstimate)), 0.96)
+            }
+        }
+
+        func collectedErrorData() -> Data {
+            lock.withLock { errChunks }
+        }
+    }
+
+    private static func runStreamingProcess(
+        executable: String,
+        arguments: [String],
+        totalLinesEstimate: Int,
+        token: ArchiveCancellationToken
+    ) throws -> String {
+        if token.isCancelled { throw EngineError.cancelled }
+        let proc = Process()
+        proc.executableURL = URL(fileURLWithPath: executable)
+        proc.arguments = arguments
+
+        let outPipe = Pipe()
+        let errPipe = Pipe()
+        proc.standardOutput = outPipe
+        proc.standardError = errPipe
+
+        let accumulator = StreamProgressAccumulator(totalEstimate: totalLinesEstimate)
+
+        outPipe.fileHandleForReading.readabilityHandler = { h in
+            if let fraction = accumulator.record(data: h.availableData, isError: false) {
+                Task { @MainActor in
+                    ArchiveJobProgress.shared.update(fraction: fraction)
+                }
+            }
+        }
+        errPipe.fileHandleForReading.readabilityHandler = { h in
+            if let fraction = accumulator.record(data: h.availableData, isError: true) {
+                Task { @MainActor in
+                    ArchiveJobProgress.shared.update(fraction: fraction)
+                }
+            }
+        }
+
+        try proc.run()
+        token.bind(proc)
+        proc.waitUntilExit()
+
+        outPipe.fileHandleForReading.readabilityHandler = nil
+        errPipe.fileHandleForReading.readabilityHandler = nil
+
+        if token.isCancelled { throw EngineError.cancelled }
+        if proc.terminationStatus != 0 {
+            let finalErr = accumulator.collectedErrorData() + errPipe.fileHandleForReading.readDataToEndOfFile()
+            let errText = String(data: finalErr, encoding: .utf8) ?? "exit \(proc.terminationStatus)"
+            throw EngineError.extractionFailed(errText)
+        }
+        return ""
     }
 }

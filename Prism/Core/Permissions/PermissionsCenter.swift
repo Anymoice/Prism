@@ -4,6 +4,7 @@ import AVFoundation
 import CoreGraphics
 import Observation
 import ScreenCaptureKit
+import UserNotifications
 
 /// On-demand macOS TCC permission checker, live ScreenCaptureKit prober, & System Settings router.
 ///
@@ -23,6 +24,7 @@ public final class PermissionsCenter {
     public private(set) var hasInputMonitoring: Bool = false
     public private(set) var hasMicrophone: Bool = false
     public private(set) var hasCamera: Bool = false
+    public private(set) var hasNotifications: Bool = false
     public private(set) var lastStatusNote: String?
 
     private var activeObserver: NSObjectProtocol?
@@ -49,6 +51,17 @@ public final class PermissionsCenter {
         hasInputMonitoring = CGPreflightListenEventAccess()
         hasMicrophone = AVCaptureDevice.authorizationStatus(for: .audio) == .authorized
         hasCamera = AVCaptureDevice.authorizationStatus(for: .video) == .authorized
+        Task { @MainActor [weak self] in
+            await self?.refreshNotificationsAsync()
+        }
+    }
+
+    public func refreshNotificationsAsync() async {
+        let settings = await UNUserNotificationCenter.current().notificationSettings()
+        hasNotifications = (
+            settings.authorizationStatus == .authorized ||
+            settings.authorizationStatus == .provisional
+        )
     }
 
     /// Performs a genuine live `ScreenCaptureKit` check without triggering a duplicate system prompt loop.
@@ -111,6 +124,10 @@ public final class PermissionsCenter {
             hasMicrophone = true
             return true
         }
+        if status == .denied || status == .restricted {
+            openMicrophoneSettings()
+            return false
+        }
         let granted = await AVCaptureDevice.requestAccess(for: .audio)
         hasMicrophone = granted
         return granted
@@ -122,9 +139,57 @@ public final class PermissionsCenter {
             hasCamera = true
             return true
         }
+        if status == .denied || status == .restricted {
+            openCameraSettings()
+            return false
+        }
         let granted = await AVCaptureDevice.requestAccess(for: .video)
         hasCamera = granted
         return granted
+    }
+
+    @discardableResult
+    public func requestNotificationsExplicitly() async -> Bool {
+        let settings = await UNUserNotificationCenter.current().notificationSettings()
+        if settings.authorizationStatus == .authorized || settings.authorizationStatus == .provisional {
+            hasNotifications = true
+            return true
+        }
+        if settings.authorizationStatus == .denied {
+            openNotificationsSettings()
+            return false
+        }
+        do {
+            let granted = try await UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .sound, .badge])
+            hasNotifications = granted
+            if !granted {
+                openNotificationsSettings()
+            }
+            return granted
+        } catch {
+            openNotificationsSettings()
+            return false
+        }
+    }
+
+    public func openMicrophoneSettings() {
+        openSystemSettingsPane("Privacy_Microphone")
+    }
+
+    public func openCameraSettings() {
+        openSystemSettingsPane("Privacy_Camera")
+    }
+
+    public func openPasteboardSettings() {
+        if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Pasteboard") {
+            NSWorkspace.shared.open(url)
+        }
+    }
+
+    public func openNotificationsSettings() {
+        if let url = URL(string: "x-apple.systempreferences:com.apple.Notifications-Settings.extension") {
+            NSWorkspace.shared.open(url)
+        }
     }
 
     public func openSystemSettingsPane(_ anchor: String) {

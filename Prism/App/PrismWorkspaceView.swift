@@ -2,13 +2,13 @@ import AppKit
 import SwiftUI
 
 public enum PrismWorkspaceSection: String, CaseIterable, Identifiable, Sendable {
-    case wellness = "屏幕时间与护眼"
+    case captureAndRecord = "截图与高清录屏"
     case clipboard = "剪贴板历史库"
     case archive = "解压缩与打包"
     case imageViewer = "极速 HDR 看图"
-    case mouseScroll = "鼠标滚轮增强"
     case pdfToolkit = "PDF 阅读与工具"
-    case captureAndRecord = "截图与高清录屏"
+    case mouseScroll = "鼠标滚轮增强"
+    case wellness = "屏幕时间与护眼"
     case takeover = "文件关联与权限引导"
     case settings = "模块开关与偏好"
 
@@ -29,12 +29,18 @@ public enum PrismWorkspaceSection: String, CaseIterable, Identifiable, Sendable 
     }
 }
 
-/// Unified native macOS 26 `NavigationSplitView` main workspace window hosting all 8 modules,
-/// modular zero-overhead switches, and the guided file-association takeover wizard.
+/// Unified native macOS 26/27 `NavigationSplitView` main workspace window hosting all 8 modules
+/// organized into 4 semantic sidebar groups with live status badges, grouped settings, and 1-click updater.
 public struct PrismWorkspaceView: View {
     @State private var selection: PrismWorkspaceSection
     @Bindable private var settings = PrismSettings.shared
     private let recorder = ScreenRecorderEngine.shared
+    private let clipboard = ClipboardService.shared
+    private let mouseScroll = MouseScrollEngine.shared
+    private let wellness = WellnessCoordinator.shared
+    private let archiveProgress = ArchiveJobProgress.shared
+    private let updater = GitHubUpdateChecker.shared
+    private let pinned = PinnedImageManager.shared
 
     public init(initialSection: PrismWorkspaceSection = .wellness) {
         _selection = State(initialValue: initialSection)
@@ -42,15 +48,97 @@ public struct PrismWorkspaceView: View {
 
     public var body: some View {
         NavigationSplitView {
-            List(PrismWorkspaceSection.allCases, selection: $selection) { section in
-                Label(section.rawValue, systemImage: section.icon)
-                    .tag(section)
+            List(selection: $selection) {
+                Section("效率核心") {
+                    sidebarRow(.captureAndRecord)
+                    sidebarRow(.clipboard)
+                }
+                Section("文件与媒体") {
+                    sidebarRow(.archive)
+                    sidebarRow(.imageViewer)
+                    sidebarRow(.pdfToolkit)
+                }
+                Section("输入与健康") {
+                    sidebarRow(.mouseScroll)
+                    sidebarRow(.wellness)
+                }
+                Section("系统与偏好") {
+                    sidebarRow(.takeover)
+                    sidebarRow(.settings)
+                }
             }
-            .navigationSplitViewColumnWidth(min: 195, ideal: 215, max: 250)
+            .navigationSplitViewColumnWidth(min: 205, ideal: 225, max: 260)
         } detail: {
             detailContent
         }
-        .frame(minWidth: 960, minHeight: 640)
+        .frame(minWidth: 980, minHeight: 650)
+    }
+
+    @ViewBuilder
+    private func sidebarRow(_ section: PrismWorkspaceSection) -> some View {
+        HStack(spacing: 8) {
+            Label(section.rawValue, systemImage: section.icon)
+            Spacer(minLength: 4)
+            sidebarBadge(for: section)
+        }
+        .tag(section)
+    }
+
+    @ViewBuilder
+    private func sidebarBadge(for section: PrismWorkspaceSection) -> some View {
+        switch section {
+        case .captureAndRecord:
+            if recorder.isRecording {
+                Text("REC \(recorder.elapsedSeconds)s")
+                    .font(.system(size: 10, weight: .bold, design: .monospaced))
+                    .padding(.horizontal, 6)
+                    .padding(.vertical, 2)
+                    .background(Capsule().fill(.red.opacity(0.85)))
+                    .foregroundStyle(.white)
+            } else if !pinned.activePanels.isEmpty {
+                Text("贴图 \(pinned.activePanels.count)")
+                    .font(.caption2.monospacedDigit())
+                    .foregroundStyle(.secondary)
+            }
+        case .clipboard:
+            if !clipboard.items.isEmpty {
+                Text("\(clipboard.items.count)")
+                    .font(.caption2.monospacedDigit())
+                    .foregroundStyle(.secondary)
+            }
+        case .archive:
+            if archiveProgress.isRunning {
+                ProgressView()
+                    .controlSize(.mini)
+            }
+        case .mouseScroll:
+            if settings.isMouseScrollEnabled {
+                Circle()
+                    .fill(mouseScroll.isTemporarilyPaused ? Color.orange : Color.green)
+                    .frame(width: 7, height: 7)
+            }
+        case .wellness:
+            if wellness.isPomodoroActive {
+                Text("🍅\(wellness.pomodoroRemainingSeconds / 60)m")
+                    .font(.caption2.monospacedDigit())
+                    .foregroundStyle(.orange)
+            } else if wellness.todayTotalSeconds > 0 {
+                Text(WellnessCoordinator.formatDuration(wellness.todayTotalSeconds))
+                    .font(.caption2.monospacedDigit())
+                    .foregroundStyle(.secondary)
+            }
+        case .settings:
+            if updater.hasAvailableUpdate {
+                Text("新版本")
+                    .font(.system(size: 10, weight: .semibold))
+                    .padding(.horizontal, 6)
+                    .padding(.vertical, 2)
+                    .background(Capsule().fill(Color.accentColor))
+                    .foregroundStyle(.white)
+            }
+        default:
+            EmptyView()
+        }
     }
 
     @ViewBuilder
@@ -81,7 +169,7 @@ public struct PrismWorkspaceView: View {
         ScrollView {
             VStack(alignment: .leading, spacing: 20) {
                 VStack(alignment: .leading, spacing: 12) {
-                    Text("1Capture 风格一体化截图、长截图与贴图套件")
+                    Text("1Capture 风格多屏全能截图、离线神经翻译、多图拼接与贴图套件")
                         .font(.headline)
 
                     HStack(spacing: 16) {
@@ -109,15 +197,16 @@ public struct PrismWorkspaceView: View {
                     .font(.subheadline)
 
                     HStack(spacing: 18) {
-                        Toggle("选区时显示 5x 放大镜与色值", isOn: $settings.showCaptureMagnifierLoupe)
+                        Toggle("5x 放大镜坐标与色值 (C 键切换)", isOn: $settings.showCaptureMagnifierLoupe)
+                        Toggle("纯净壁纸桌面模式", isOn: $settings.captureCleanDesktopMode)
                         Toggle("截图快门提示音", isOn: $settings.playCaptureShutterSound)
-                        Toggle("默认附加 1px 描边", isOn: $settings.screenshotOnePixelBorder)
+                        Toggle("默认 1px 描边", isOn: $settings.screenshotOnePixelBorder)
 
                         HStack(spacing: 6) {
-                            Text("文件名前缀:").foregroundStyle(.secondary)
+                            Text("前缀:").foregroundStyle(.secondary)
                             TextField("Prism", text: $settings.customScreenshotFilePrefix)
                                 .textFieldStyle(.roundedBorder)
-                                .frame(width: 96)
+                                .frame(width: 90)
                         }
                     }
                     .font(.subheadline)
@@ -127,17 +216,16 @@ public struct PrismWorkspaceView: View {
                             Button {
                                 ScreenshotCoordinator.shared.startCapture(mode: .interactiveArea)
                             } label: {
-                                Label("全能框选 (16项标注/翻译/标尺/长截图)", systemImage: "crop")
+                                Label("全能框选 (16项标注/标尺/长截图)", systemImage: "crop")
                             }
                             .buttonStyle(.glassProminent)
 
                             Button {
-                                ScreenshotCoordinator.shared.startCapture(mode: .lastArea)
+                                ScreenshotCoordinator.shared.startCapture(mode: .interactiveTranslate)
                             } label: {
-                                Label("重截上次区域", systemImage: "arrow.counterclockwise")
+                                Label("框选离线翻译", systemImage: "character.bubble")
                             }
                             .buttonStyle(.glass)
-                            .disabled(ScreenshotCoordinator.shared.lastCapturedRect == nil)
 
                             Button {
                                 ScreenshotCoordinator.shared.startCapture(mode: .interactiveOCR)
@@ -149,14 +237,14 @@ public struct PrismWorkspaceView: View {
                             Button {
                                 PinnedImageManager.shared.pinCurrentClipboardImage()
                             } label: {
-                                Label("剪贴板图片/文字贴图", systemImage: "pin.fill")
+                                Label("剪贴板贴图", systemImage: "pin.fill")
                             }
                             .buttonStyle(.glass)
 
                             Button {
-                                ScreenshotCoordinator.shared.startCapture(mode: .fullScreen, delaySeconds: 3)
+                                ScreenshotCoordinator.shared.presentStitchStudioFromFilePicker()
                             } label: {
-                                Label("延时 3 秒全屏", systemImage: "timer")
+                                Label("多图横纵拼接 / 转 PDF", systemImage: "rectangle.split.2x1")
                             }
                             .buttonStyle(.glass)
                         }
@@ -166,7 +254,7 @@ public struct PrismWorkspaceView: View {
                 .prismGlassCard(cornerRadius: 18)
 
                 VStack(alignment: .leading, spacing: 12) {
-                    Text("1Capture 风格高清录屏、实时屏幕画板与剪辑引擎")
+                    Text("防崩溃分段高清录屏、单窗口纯净录制与单应用内录引擎")
                         .font(.headline)
 
                     HStack(spacing: 16) {
@@ -199,16 +287,28 @@ public struct PrismWorkspaceView: View {
                         .frame(width: 120)
                     }
 
+                    HStack(spacing: 16) {
+                        Toggle("免驱动系统内录音频", isOn: $settings.recordSystemAudio)
+                        if settings.recordSystemAudio {
+                            Picker("音源过滤", selection: Bindable(recorder).isolatedAudioBundleID) {
+                                Text("系统全局声音").tag("")
+                                ForEach(runningUserApps, id: \.bundleIdentifier) { app in
+                                    Text("仅录制：\(app.localizedName ?? app.bundleIdentifier ?? "App")")
+                                        .tag(app.bundleIdentifier ?? "")
+                                }
+                            }
+                            .frame(width: 240)
+                        }
+                        Toggle("同步录制麦克风与实时电平表", isOn: $settings.recordMicrophone)
+                    }
+                    .font(.subheadline)
+
                     VStack(alignment: .leading, spacing: 8) {
                         HStack(spacing: 18) {
-                            Toggle("免驱动系统全局内录音频", isOn: $settings.recordSystemAudio)
-                            Toggle("同步录制麦克风配音", isOn: $settings.recordMicrophone)
                             Toggle("快捷键按键回显胶囊", isOn: $settings.showKeystrokeHUDDuringRecording)
-                        }
-                        HStack(spacing: 18) {
                             Toggle("鼠标点击扩散波纹高亮", isOn: $settings.showMouseClickEffects)
-                            Toggle("光标跟随聚焦光环 (Cursor Halo)", isOn: $settings.showCursorHaloDuringRecording)
-                            Toggle("实时标注使用激光笔（3秒自动消隐）", isOn: $settings.liveDrawingLaserMode)
+                            Toggle("光标聚焦光环 (Cursor Halo)", isOn: $settings.showCursorHaloDuringRecording)
+                            Toggle("激光笔标注（3秒自动消隐）", isOn: $settings.liveDrawingLaserMode)
                         }
                         HStack(spacing: 18) {
                             Toggle("点击自动平滑缩放导出 (Auto-Zoom)", isOn: $settings.enableAutoZoomOnRecordingClick)
@@ -238,10 +338,21 @@ public struct PrismWorkspaceView: View {
                             .buttonStyle(.glassProminent)
                             .tint(recorder.isRecording ? .red : .accentColor)
 
-                            Button("框选区域录屏 / 录 GIF") {
+                            Button {
                                 ScreenshotCoordinator.shared.startCapture(mode: .interactiveArea)
+                            } label: {
+                                Label("框选区域录屏 / GIF", systemImage: "rectangle.dashed.badge.record")
                             }
                             .buttonStyle(.glass)
+                            .disabled(recorder.isRecording)
+
+                            Button {
+                                recorder.presentWindowPickerAndRecord()
+                            } label: {
+                                Label("单窗口纯净隔离录制", systemImage: "macwindow.badge.plus")
+                            }
+                            .buttonStyle(.glass)
+                            .disabled(recorder.isRecording)
 
                             Button("打开保存目录") {
                                 try? FileManager.default.createDirectory(at: settings.saveDirectoryURL, withIntermediateDirectories: true)
@@ -258,270 +369,261 @@ public struct PrismWorkspaceView: View {
         }
     }
 
+    private var runningUserApps: [NSRunningApplication] {
+        NSWorkspace.shared.runningApplications.filter {
+            $0.activationPolicy == .regular &&
+            $0.bundleIdentifier != nil &&
+            $0.bundleIdentifier != Bundle.main.bundleIdentifier
+        }
+    }
+
     private var modularSettingsView: some View {
-        let updater = GitHubUpdateChecker.shared
         let permissions = PermissionsCenter.shared
 
-        return ScrollView {
-            VStack(alignment: .leading, spacing: 18) {
-                softwareUpdateCard(updater: updater)
+        return Form {
+            Section("版本检查与一键无感覆盖更新") {
+                softwareUpdateSectionContent
+            }
 
-                permissionsTroubleshooterCard(permissions: permissions)
+            Section("系统权限全量快检与排障") {
+                permissionsTroubleshooterContent(permissions: permissions)
+            }
 
-                generalAndShortcutsCard
-
-                Text("八大原生模块独立启停开关（关闭即彻底卸载对应后台监听与内存）")
-                    .font(.headline)
-
-                VStack(spacing: 10) {
-                    moduleSwitchRow("1. 截图、置顶贴图、16 项标注、翻译与离线 OCR", subtitle: "支持选区直接即时标注、像素标尺、Vision 自动打码、PNG/JPEG/HEIC/WebP", isOn: $settings.isCaptureEnabled)
-                    moduleSwitchRow("2. 高清录屏、系统内录与按键回显", subtitle: "支持 H.264/HEVC、点击自动平滑缩放 (Auto-Zoom) 与激光笔", isOn: $settings.isRecorderEnabled)
-                    moduleSwitchRow("3. 剪贴板历史中心（本地 AES-256 加密存储）", subtitle: "支持粘贴队列、多选合并、智能文本变换 · 自动过滤密码标记", isOn: $settings.isClipboardEnabled)
-                    moduleSwitchRow("4. 原生解压缩与清净归档器（防路径穿越/解压炸弹）", subtitle: "支持 ZIP / 7Z / RAR / TAR / GZ / BZ2 / XZ / AAR 与中文编码修复", isOn: $settings.isArchiveEnabled)
-                    moduleSwitchRow("5. 极速 EDR / HDR 看图与实况文本", subtitle: "支持 RAW / HEIC / WebP / GIF / TIFF 双击极速打开", isOn: $settings.isImageViewerEnabled)
-                    moduleSwitchRow("6. 鼠标滚轮增强（独立 CGEventTap 引擎）", subtitle: "仅反转外接鼠标滚轮、不影响触控板 · 120Hz 平滑滚动与按应用排除", isOn: $settings.isMouseScrollEnabled)
-                    moduleSwitchRow("7. 原生 PDFKit 阅读批注与工具箱", subtitle: "支持暗黑阅读、触控板手写签名、加密/解密与双层可搜索 OCR PDF", isOn: $settings.isPDFToolkitEnabled)
-                    moduleSwitchRow("8. 屏幕使用时间统计与护眼休息遮罩", subtitle: "支持日/周图表、45+5 休息周期、锁屏/睡眠自动暂停与会议自动顺延", isOn: $settings.isWellnessEnabled)
+            Section {
+                Toggle("登录 macOS 时自动启动 Prism", isOn: $settings.launchAtLogin)
+                ForEach(GlobalHotKeyCenter.Action.allCases) { action in
+                    HStack {
+                        Text(action.title)
+                        Spacer()
+                        ShortcutRecorderButton(action: action)
+                    }
                 }
-                .padding(16)
-                .prismGlassCard(cornerRadius: 18)
+            } header: {
+                HStack {
+                    Text("开机自启与全局快捷键录制（自动冲突检测）")
+                    Spacer()
+                    Button("全部恢复默认") {
+                        GlobalHotKeyCenter.shared.resetAllBindings()
+                    }
+                    .controlSize(.small)
+                }
+            }
 
-                VStack(alignment: .leading, spacing: 12) {
-                    Text("剪贴板本地加密与解压缩偏好")
-                        .font(.headline)
+            Section("八大原生模块独立启停开关（关闭即彻底卸载对应后台监听与内存）") {
+                moduleSwitchRow("1. 截图、置顶贴图、拼接工作台、离线翻译与 OCR", subtitle: "支持多屏冻帧选区、16 项标注、像素标尺、Vision 自动打码、PNG/JPEG/HEIC/WebP", isOn: $settings.isCaptureEnabled)
+                moduleSwitchRow("2. 防崩溃高清录屏、单窗口隔离与单应用内录", subtitle: "支持 H.264/HEVC、2 秒分段防丢帧、麦克风电平表、点击 Auto-Zoom 与激光笔", isOn: $settings.isRecorderEnabled)
+                moduleSwitchRow("3. 剪贴板历史库与快捷短语（全二进制 AES-256 加密）", subtitle: "支持图片后台静默 OCR 检索、粘贴队列、多选合并、动态变量短语模板", isOn: $settings.isClipboardEnabled)
+                moduleSwitchRow("4. 原生解压缩与加密 ZIP 归档器（防路径穿越/炸弹）", subtitle: "支持进度条与取消、勾选局部解压、分卷识别与密码解压/加密打包", isOn: $settings.isArchiveEnabled)
+                moduleSwitchRow("5. 极速 HDR 看图、A/B 对比与批量格式转换", subtitle: "支持触控板硬件捏合缩放、导航小地图、裁剪改尺寸与抹除隐私 EXIF", isOn: $settings.isImageViewerEnabled)
+                moduleSwitchRow("6. 鼠标滚轮增强（独立 CGEventTap 引擎）", subtitle: "仅反转外接鼠标滚轮、Shift 横滚、Option 飞轮加速、侧键映射与按应用独立调速", isOn: $settings.isMouseScrollEnabled)
+                moduleSwitchRow("7. 原生 PDFKit 阅读批注与工具箱", subtitle: "支持密码解锁/移除、缩略图拖拽重排、一键裁白边、批注固化防篡改与双层 OCR", isOn: $settings.isPDFToolkitEnabled)
+                moduleSwitchRow("8. 屏幕使用时间、每日限额提醒与专注番茄钟", subtitle: "支持 30 秒批处理低功耗落盘、日/周图表、45+5 护眼遮罩与本地 CSV/JSON 导出", isOn: $settings.isWellnessEnabled)
+            }
 
-                    Toggle("使用 AES-256-GCM 加密存储本地剪贴板历史（密钥存于本机钥匙串）", isOn: $settings.clipboardLocalEncryptionEnabled)
-                    Text("提示：在 macOS 26/27「系统设置 → 隐私与安全性 → 从其他 App 粘贴」中将 Prism 设为「始终允许」，可避免后台记录剪贴板时频繁弹窗。")
+            Section("剪贴板本地加密与解压缩偏好") {
+                Toggle("使用 AES-256-GCM 加密存储本地剪贴板文本、图片与富文本（密钥存于本机钥匙串）", isOn: $settings.clipboardLocalEncryptionEnabled)
+                HStack {
+                    Text("提示：在「系统设置 → 隐私与安全性 → 从其他 App 粘贴」中设为「始终允许」可彻底免弹窗")
                         .font(.caption)
                         .foregroundStyle(.secondary)
-
-                    Divider().opacity(0.3)
-
-                    Picker("Finder 双击压缩包行为", selection: $settings.archiveDoubleClickAction) {
-                        ForEach(PrismSettings.ArchiveDoubleClickAction.allCases, id: \.rawValue) { act in
-                            Text(act.title).tag(act)
-                        }
+                    Spacer()
+                    Button("跳转粘贴设置") {
+                        permissions.openPasteboardSettings()
                     }
-                    .frame(maxWidth: 420)
-
-                    Toggle("创建压缩包时默认剔除 .DS_Store 与 __MACOSX 隐藏文件", isOn: $settings.stripMacMetadataOnCompress)
+                    .controlSize(.small)
                 }
-                .padding(16)
-                .prismGlassCard(cornerRadius: 18)
+                Picker("Finder 双击压缩包行为", selection: $settings.archiveDoubleClickAction) {
+                    ForEach(PrismSettings.ArchiveDoubleClickAction.allCases, id: \.rawValue) { act in
+                        Text(act.title).tag(act)
+                    }
+                }
+                Toggle("创建压缩包时默认剔除 .DS_Store 与 __MACOSX 隐藏文件", isOn: $settings.stripMacMetadataOnCompress)
             }
-            .padding(24)
         }
+        .formStyle(.grouped)
         .task {
             permissions.refreshStatuses()
             await permissions.probeScreenCaptureLive()
         }
     }
 
-    private var generalAndShortcutsCard: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            HStack {
-                Text("开机自启与全局快捷键录制（自动冲突检测）")
+    @ViewBuilder
+    private var softwareUpdateSectionContent: some View {
+        HStack(spacing: 14) {
+            Image(nsImage: NSApp.applicationIconImage)
+                .resizable()
+                .frame(width: 44, height: 44)
+                .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+
+            VStack(alignment: .leading, spacing: 2) {
+                Text("Prism（棱镜） v\(updater.currentVersion) (Build \(updater.currentBuildNumber))")
                     .font(.headline)
-                Spacer()
-                Toggle("登录 macOS 时自动启动 Prism", isOn: $settings.launchAtLogin)
-                    .toggleStyle(.switch)
-                    .controlSize(.small)
+                Text("macOS 26+/27 原生 Liquid Glass 八合一效率套件 · 支持一键静默覆盖更新")
                     .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
 
-                Button("全部恢复默认") {
-                    GlobalHotKeyCenter.shared.resetAllBindings()
-                }
-                .buttonStyle(.glass)
+            Spacer()
+
+            Toggle("自动检查", isOn: Bindable(updater).autoCheckEnabled)
+                .toggleStyle(.switch)
                 .controlSize(.small)
-            }
 
-            Divider().opacity(0.3)
-
-            VStack(spacing: 8) {
-                ForEach(GlobalHotKeyCenter.Action.allCases) { action in
-                    HStack {
-                        Text(action.title)
-                            .font(.subheadline)
-                        Spacer()
-                        ShortcutRecorderButton(action: action)
-                    }
-                }
+            Button {
+                Task { await updater.checkForUpdates(userInitiated: true) }
+            } label: {
+                Label("检查更新", systemImage: "arrow.triangle.2.circlepath")
             }
+            .buttonStyle(.borderedProminent)
         }
-        .padding(16)
-        .prismGlassCard(cornerRadius: 18)
-    }
 
-    private func softwareUpdateCard(updater: GitHubUpdateChecker) -> some View {
-        VStack(alignment: .leading, spacing: 12) {
-            HStack(spacing: 14) {
-                Image(nsImage: NSApp.applicationIconImage)
-                    .resizable()
-                    .frame(width: 48, height: 48)
-                    .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
-
-                VStack(alignment: .leading, spacing: 3) {
-                    Text("Prism（棱镜） v\(updater.currentVersion) (Build \(updater.currentBuildNumber))")
-                        .font(.headline)
-                    Text("macOS 26+ 原生 Liquid Glass 全能效率套件 · GitHub Releases 自动检测")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                }
-
-                Spacer()
-
-                Toggle("启动时自动检查更新", isOn: Bindable(updater).autoCheckEnabled)
-                    .toggleStyle(.switch)
-                    .controlSize(.small)
+        switch updater.state {
+        case .idle:
+            EmptyView()
+        case .checking:
+            HStack(spacing: 8) {
+                ProgressView().controlSize(.small)
+                Text("正在查询 GitHub Releases 最新版本...")
                     .font(.caption)
-
-                Button {
-                    Task { await updater.checkForUpdates(userInitiated: true) }
-                } label: {
-                    Label("检查更新", systemImage: "arrow.triangle.2.circlepath")
-                }
-                .buttonStyle(.glassProminent)
+                    .foregroundStyle(.secondary)
             }
-
-            switch updater.state {
-            case .idle:
-                EmptyView()
-            case .checking:
-                HStack(spacing: 8) {
-                    ProgressView().controlSize(.small)
-                    Text("正在查询 GitHub Releases 最新版本...")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                }
-            case .upToDate(let latest):
-                Label("当前已是最新版本（v\(latest)）", systemImage: "checkmark.circle.fill")
-                    .font(.caption.weight(.medium))
-                    .foregroundStyle(.green)
-            case .updateAvailable(let release):
-                VStack(alignment: .leading, spacing: 8) {
-                    HStack {
-                        Label("发现新版本 \(release.tagName)", systemImage: "sparkles")
-                            .font(.subheadline.bold())
-                            .foregroundStyle(.blue)
-                        if let size = release.dmgSizeBytes {
-                            Text("(\(ByteCountFormatter.string(fromByteCount: size, countStyle: .file)))")
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
-                        }
-                        Spacer()
-                        Button("下载并打开 Prism.dmg") {
-                            Task { await updater.downloadAndMountDMG(for: release) }
-                        }
-                        .buttonStyle(.glassProminent)
-                        .controlSize(.small)
-
-                        Button("查看更新日志") {
-                            NSWorkspace.shared.open(release.htmlURL)
-                        }
-                        .buttonStyle(.glass)
-                        .controlSize(.small)
-                    }
-
-                    if !release.notes.isEmpty {
-                        Text(release.notes)
+        case .upToDate(let latest):
+            Label("当前已是最新版本（v\(latest)）", systemImage: "checkmark.circle.fill")
+                .font(.caption.weight(.medium))
+                .foregroundStyle(.green)
+        case .updateAvailable(let release):
+            VStack(alignment: .leading, spacing: 8) {
+                HStack {
+                    Label("发现新版本 \(release.tagName)", systemImage: "sparkles")
+                        .font(.subheadline.bold())
+                        .foregroundStyle(.blue)
+                    if let size = release.dmgSizeBytes {
+                        Text("(\(ByteCountFormatter.string(fromByteCount: size, countStyle: .file)))")
                             .font(.caption)
                             .foregroundStyle(.secondary)
-                            .lineLimit(4)
                     }
-                }
-                .padding(12)
-                .background(RoundedRectangle(cornerRadius: 12).fill(.primary.opacity(0.06)))
-            case .downloading(_, let release):
-                HStack(spacing: 8) {
-                    ProgressView().controlSize(.small)
-                    Text("正在下载 Prism-\(release.tagName).dmg 到「下载」目录并自动解除隔离属性...")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                }
-            case .downloaded(let localDMG, let release):
-                HStack {
-                    Label("已下载并打开 Prism-\(release.tagName).dmg，请拖入 Applications 覆盖安装。", systemImage: "checkmark.seal.fill")
-                        .font(.caption.weight(.medium))
-                        .foregroundStyle(.green)
                     Spacer()
-                    Button("再次打开 DMG") {
-                        NSWorkspace.shared.open(localDMG)
+                    Button("一键覆盖更新并自动重启") {
+                        Task { await updater.installUpdateAndRelaunch(for: release) }
                     }
-                    .buttonStyle(.glass)
+                    .buttonStyle(.borderedProminent)
+                    .controlSize(.small)
+
+                    Button("仅下载打开 DMG") {
+                        Task { await updater.downloadAndMountDMG(for: release) }
+                    }
+                    .controlSize(.small)
+
+                    Button("更新日志") {
+                        NSWorkspace.shared.open(release.htmlURL)
+                    }
                     .controlSize(.small)
                 }
-            case .failed(let message):
-                Label(message, systemImage: "exclamationmark.triangle.fill")
-                    .font(.caption)
-                    .foregroundStyle(.orange)
+
+                if !release.notes.isEmpty {
+                    Text(release.notes)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(4)
+                }
             }
+            .padding(.vertical, 4)
+        case .downloading(_, let release):
+            HStack(spacing: 8) {
+                ProgressView().controlSize(.small)
+                Text("正在下载 Prism-\(release.tagName).dmg 并自动解除隔离属性...")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+        case .installing(let release):
+            HStack(spacing: 8) {
+                ProgressView().controlSize(.small)
+                Text("正在静默挂载并替换安装 Prism \(release.tagName)，即将自动重启生效...")
+                    .font(.caption.weight(.medium))
+                    .foregroundStyle(.blue)
+            }
+        case .downloaded(let localDMG, let release):
+            HStack {
+                Label("已下载 Prism-\(release.tagName).dmg", systemImage: "checkmark.seal.fill")
+                    .font(.caption.weight(.medium))
+                    .foregroundStyle(.green)
+                Spacer()
+                Button("立即覆盖安装并重启") {
+                    Task { await updater.installUpdateAndRelaunch(localDMG: localDMG, for: release) }
+                }
+                .buttonStyle(.borderedProminent)
+                .controlSize(.small)
+                Button("在 Finder 打开 DMG") {
+                    NSWorkspace.shared.open(localDMG)
+                }
+                .controlSize(.small)
+            }
+        case .failed(let message):
+            Label(message, systemImage: "exclamationmark.triangle.fill")
+                .font(.caption)
+                .foregroundStyle(.orange)
         }
-        .padding(16)
-        .prismGlassCard(cornerRadius: 18)
     }
 
-    private func permissionsTroubleshooterCard(permissions: PermissionsCenter) -> some View {
-        VStack(alignment: .leading, spacing: 10) {
-            HStack {
-                Text("系统权限状态与授权排障")
-                    .font(.headline)
-                Spacer()
-                Button("重启 Prism 生效") {
-                    permissions.relaunchSelf()
-                }
-                .buttonStyle(.glass)
-                .controlSize(.small)
-
-                Button("已授权仍弹窗？重置旧签名缓存并重启") {
-                    permissions.resetStaleTCCAndRelaunch()
-                }
-                .buttonStyle(.glass)
-                .controlSize(.small)
+    @ViewBuilder
+    private func permissionsTroubleshooterContent(permissions: PermissionsCenter) -> some View {
+        HStack(spacing: 12) {
+            permissionBadge("屏幕录制", ok: permissions.hasScreenCapture) {
+                permissions.requestScreenCaptureExplicitly()
             }
-
-            HStack(spacing: 12) {
-                Label(
-                    permissions.hasScreenCapture ? "屏幕录制：已授权" : "屏幕录制：未授权",
-                    systemImage: permissions.hasScreenCapture ? "checkmark.circle.fill" : "exclamationmark.triangle.fill"
-                )
-                .foregroundStyle(permissions.hasScreenCapture ? .green : .orange)
-
-                Label(
-                    permissions.hasAccessibility ? "辅助功能：已授权" : "辅助功能：未授权",
-                    systemImage: permissions.hasAccessibility ? "checkmark.circle.fill" : "exclamationmark.triangle.fill"
-                )
-                .foregroundStyle(permissions.hasAccessibility ? .green : .orange)
-
-                Label(
-                    permissions.hasInputMonitoring ? "输入监控：已授权" : "输入监控：未授权",
-                    systemImage: permissions.hasInputMonitoring ? "checkmark.circle.fill" : "exclamationmark.triangle.fill"
-                )
-                .foregroundStyle(permissions.hasInputMonitoring ? .green : .orange)
-
-                Spacer()
-
-                Button("打开系统隐私设置") {
-                    permissions.openSystemSettingsPane("Privacy_ScreenCapture")
-                }
-                .buttonStyle(.glass)
-                .controlSize(.small)
+            permissionBadge("辅助功能", ok: permissions.hasAccessibility) {
+                _ = permissions.requestAccessibilityIfNeeded(prompt: true)
             }
-            .font(.caption.weight(.medium))
+            permissionBadge("输入监控", ok: permissions.hasInputMonitoring) {
+                if !permissions.requestInputMonitoringIfNeeded(prompt: true) {
+                    permissions.openSystemSettingsPane("Privacy_ListenEvent")
+                }
+            }
+            permissionBadge("麦克风", ok: permissions.hasMicrophone) {
+                Task { _ = await permissions.requestMicrophoneIfNeeded() }
+            }
+            permissionBadge("摄像头", ok: permissions.hasCamera) {
+                Task { _ = await permissions.requestCameraIfNeeded() }
+            }
+            permissionBadge("通知", ok: permissions.hasNotifications) {
+                Task { _ = await permissions.requestNotificationsExplicitly() }
+            }
         }
-        .padding(16)
-        .prismGlassCard(cornerRadius: 18)
+        .font(.caption.weight(.medium))
+
+        HStack {
+            Button("打开系统隐私设置") {
+                permissions.openSystemSettingsPane("Privacy_ScreenCapture")
+            }
+            .controlSize(.small)
+
+            Button("重启 Prism 生效") {
+                permissions.relaunchSelf()
+            }
+            .controlSize(.small)
+
+            Button("已授权仍弹窗？重置旧签名缓存并重启") {
+                permissions.resetStaleTCCAndRelaunch()
+            }
+            .controlSize(.small)
+        }
+    }
+
+    private func permissionBadge(_ name: String, ok: Bool, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Label(name, systemImage: ok ? "checkmark.circle.fill" : "exclamationmark.triangle.fill")
+                .foregroundStyle(ok ? .green : .orange)
+        }
+        .buttonStyle(.plain)
+        .help(ok ? "\(name)：已授权" : "点击前往授权\(name)")
     }
 
     private func moduleSwitchRow(_ title: String, subtitle: String, isOn: Binding<Bool>) -> some View {
-        HStack {
+        Toggle(isOn: isOn) {
             VStack(alignment: .leading, spacing: 2) {
                 Text(title).font(.subheadline.weight(.semibold))
                 Text(subtitle).font(.caption).foregroundStyle(.secondary)
             }
-            Spacer()
-            Toggle("", isOn: isOn)
-                .labelsHidden()
         }
-        .padding(.vertical, 4)
     }
 }

@@ -149,6 +149,96 @@ public enum PDFOperationsService {
         return doc.write(to: outputURL)
     }
 
+    // MARK: - Auto-Crop White Margins & Flatten Annotations / Signatures
+
+    /// Detects non-white content bounds on every page and tightens `.cropBox` with `paddingPoints` margin.
+    @MainActor
+    public static func autoCropMargins(document: PDFDocument, paddingPoints: CGFloat = 14) -> Int {
+        var croppedCount = 0
+        for i in 0..<document.pageCount {
+            guard let page = document.page(at: i) else { continue }
+            let media = page.bounds(for: .mediaBox)
+            guard media.width > 40, media.height > 40 else { continue }
+
+            let sampleW = max(Int(media.width * 0.5), 64)
+            let sampleH = max(Int(media.height * 0.5), 64)
+            var pixels = [UInt8](repeating: 255, count: sampleW * sampleH * 4)
+            guard let ctx = CGContext(
+                data: &pixels,
+                width: sampleW,
+                height: sampleH,
+                bitsPerComponent: 8,
+                bytesPerRow: sampleW * 4,
+                space: CGColorSpaceCreateDeviceRGB(),
+                bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+            ) else { continue }
+
+            ctx.setFillColor(NSColor.white.cgColor)
+            ctx.fill(CGRect(x: 0, y: 0, width: sampleW, height: sampleH))
+            ctx.saveGState()
+            ctx.scaleBy(x: CGFloat(sampleW) / media.width, y: CGFloat(sampleH) / media.height)
+            ctx.translateBy(x: -media.minX, y: -media.minY)
+            page.draw(with: .mediaBox, to: ctx)
+            ctx.restoreGState()
+
+            var minX = sampleW, minY = sampleH, maxX = 0, maxY = 0
+            var foundInk = false
+            for row in 0..<sampleH {
+                let rowBase = row * sampleW * 4
+                for col in 0..<sampleW {
+                    let off = rowBase + col * 4
+                    if pixels[off] < 245 || pixels[off + 1] < 245 || pixels[off + 2] < 245 {
+                        foundInk = true
+                        if col < minX { minX = col }
+                        if col > maxX { maxX = col }
+                        if row < minY { minY = row }
+                        if row > maxY { maxY = row }
+                    }
+                }
+            }
+            guard foundInk, maxX > minX, maxY > minY else { continue }
+
+            // Note: CGBitmapContext row 0 is top of image, whereas PDF mediaBox Y=0 is bottom!
+            let sx = media.width / CGFloat(sampleW)
+            let sy = media.height / CGFloat(sampleH)
+            let pdfMinX = max(media.minX + CGFloat(minX) * sx - paddingPoints, media.minX)
+            let pdfMaxX = min(media.minX + CGFloat(maxX + 1) * sx + paddingPoints, media.maxX)
+            let pdfMinY = max(media.minY + CGFloat(sampleH - 1 - maxY) * sy - paddingPoints, media.minY)
+            let pdfMaxY = min(media.minY + CGFloat(sampleH - minY) * sy + paddingPoints, media.maxY)
+
+            let newBox = CGRect(
+                x: pdfMinX,
+                y: pdfMinY,
+                width: max(pdfMaxX - pdfMinX, 36),
+                height: max(pdfMaxY - pdfMinY, 36)
+            )
+            page.setBounds(newBox, for: .cropBox)
+            croppedCount += 1
+        }
+        return croppedCount
+    }
+
+    /// Bakes all interactive annotations, highlights, and vector ink signatures permanently into page artwork.
+    public static func flattenDocument(document: PDFDocument, outputURL: URL) -> Bool {
+        guard document.pageCount > 0 else { return false }
+        var firstBox = document.page(at: 0)?.bounds(for: .cropBox) ?? CGRect(x: 0, y: 0, width: 612, height: 792)
+        guard let consumer = CGDataConsumer(url: outputURL as CFURL),
+              let pdfCtx = CGContext(consumer: consumer, mediaBox: &firstBox, nil) else {
+            return false
+        }
+
+        for idx in 0..<document.pageCount {
+            guard let page = document.page(at: idx) else { continue }
+            let box = page.bounds(for: .cropBox)
+            let pageInfo = [kCGPDFContextMediaBox: NSValue(rect: box)] as CFDictionary
+            pdfCtx.beginPDFPage(pageInfo)
+            page.draw(with: .cropBox, to: pdfCtx)
+            pdfCtx.endPDFPage()
+        }
+        pdfCtx.closePDF()
+        return true
+    }
+
     // MARK: - Images <-> PDF Conversion
 
     public static func imagesToPDF(imageURLs: [URL], outputURL: URL) {

@@ -1,12 +1,14 @@
 import AppKit
 import SwiftUI
+import VisionKit
 
-/// Floating desktop Pinned Image ("贴图") borderless NSPanel with full 1Capture parity:
+/// Floating desktop Pinned Image ("贴图") borderless NSPanel with full 1Capture Pro parity:
 /// - Scroll-to-zoom (20%–500%), opacity presets, click-through lock
-/// - Full Right-Click Context Menu (Copy, Save PNG/JPEG/WebP, OCR, Vision Remove Background,
+/// - 8pt Magnetic Edge Snapping against screen visibleFrame edges and sibling pinned panels (hold `⌥` to bypass)
+/// - Interactive Live Text (`实况文本` via `ImageAnalysisOverlayView`) for direct text highlighting & link/QR clicking
+/// - Full Right-Click Context Menu (Copy, Save PNG/JPEG/HEIC/WebP, OCR, Offline Translate, Remove Background,
 ///   Re-annotate, Quick Note, Square/Rounded Corners, 1px Border, Zoom/Opacity presets, Hide/Close All)
-/// - Pin Clipboard Image OR Pin Clipboard Text rendered as a clean desktop card!
-/// - Hide / Show All Pinned Images & Restore Last Closed Pinned Image
+/// - Pin Clipboard Image OR Pin Clipboard Text rendered as a clean desktop memo card!
 @MainActor
 public final class PinnedImageManager {
     public static let shared = PinnedImageManager()
@@ -41,7 +43,7 @@ public final class PinnedImageManager {
         panel.orderFrontRegardless()
     }
 
-    /// 1Capture v1.8.2 parity: Pins clipboard image, OR if clipboard holds text, renders it as a crisp desktop memo card!
+    /// Pins clipboard image, OR if clipboard holds text, renders it as a crisp desktop memo card!
     public func pinCurrentClipboardImage() {
         let pb = NSPasteboard.general
         if let img = NSImage(pasteboard: pb) {
@@ -86,6 +88,56 @@ public final class PinnedImageManager {
         }
         activePanels.removeAll()
         allHidden = false
+    }
+
+    /// Pure magnetic snap calculation (8pt threshold against screen visibleFrame and sibling frames).
+    public static func snapRect(
+        _ candidate: NSRect,
+        screenVisibleFrame: NSRect,
+        siblingFrames: [NSRect],
+        threshold: CGFloat = 8.0
+    ) -> NSRect {
+        var result = candidate
+
+        // Screen edge snapping
+        if abs(result.minX - screenVisibleFrame.minX) <= threshold {
+            result.origin.x = screenVisibleFrame.minX
+        } else if abs(result.maxX - screenVisibleFrame.maxX) <= threshold {
+            result.origin.x = screenVisibleFrame.maxX - result.width
+        }
+
+        if abs(result.minY - screenVisibleFrame.minY) <= threshold {
+            result.origin.y = screenVisibleFrame.minY
+        } else if abs(result.maxY - screenVisibleFrame.maxY) <= threshold {
+            result.origin.y = screenVisibleFrame.maxY - result.height
+        }
+
+        // Sibling panel edge & alignment snapping (with 6pt clean gap for adjacent edges)
+        let gap: CGFloat = 6.0
+        for sib in siblingFrames {
+            // Horizontal adjacency & edge alignment
+            if abs(result.minX - (sib.maxX + gap)) <= threshold {
+                result.origin.x = sib.maxX + gap
+            } else if abs(result.maxX - (sib.minX - gap)) <= threshold {
+                result.origin.x = sib.minX - gap - result.width
+            } else if abs(result.minX - sib.minX) <= threshold {
+                result.origin.x = sib.minX
+            } else if abs(result.maxX - sib.maxX) <= threshold {
+                result.origin.x = sib.maxX - result.width
+            }
+
+            // Vertical adjacency & edge alignment
+            if abs(result.minY - (sib.maxY + gap)) <= threshold {
+                result.origin.y = sib.maxY + gap
+            } else if abs(result.maxY - (sib.minY - gap)) <= threshold {
+                result.origin.y = sib.minY - gap - result.height
+            } else if abs(result.minY - sib.minY) <= threshold {
+                result.origin.y = sib.minY
+            } else if abs(result.maxY - sib.maxY) <= threshold {
+                result.origin.y = sib.maxY - result.height
+            }
+        }
+        return result
     }
 
     private func renderTextCardImage(text: String) -> NSImage? {
@@ -154,10 +206,27 @@ public final class PinnedImagePanel: NSPanel {
         installContentView(image: image, initialNote: initialNote)
     }
 
+    public override func constrainFrameRect(_ frameRect: NSRect, to screen: NSScreen?) -> NSRect {
+        // Hold Option (⌥) while dragging to bypass magnetic snapping
+        if NSEvent.modifierFlags.contains(.option) {
+            return frameRect
+        }
+        let targetScreen = screen ?? self.screen ?? NSScreen.main
+        guard let visible = targetScreen?.visibleFrame else { return frameRect }
+        let siblings = PinnedImageManager.shared.activePanels
+            .filter { $0 !== self && $0.isVisible }
+            .map(\.frame)
+        return PinnedImageManager.snapRect(frameRect, screenVisibleFrame: visible, siblingFrames: siblings)
+    }
+
     private func installContentView(image: NSImage, initialNote: String) {
         let root = PinnedImageContentView(
             image: image,
             initialNote: initialNote,
+            onLiveTextModeChanged: { [weak self] active in
+                // Disable window-background dragging while highlighting Live Text words
+                self?.isMovableByWindowBackground = !active
+            },
             onOpacityChange: { [weak self] alpha in
                 self?.alphaValue = alpha
             },
@@ -240,9 +309,77 @@ public final class PinnedImagePanel: NSPanel {
     public override var canBecomeKey: Bool { !isClickThrough }
 }
 
+private struct PinnedLiveTextOverlay: NSViewRepresentable {
+    let image: NSImage
+
+    func makeCoordinator() -> Coordinator { Coordinator() }
+
+    func makeNSView(context: Context) -> NSView {
+        let container = NSView(frame: .zero)
+        let imageView = NSImageView(frame: .zero)
+        imageView.imageScaling = .scaleProportionallyUpOrDown
+        imageView.translatesAutoresizingMaskIntoConstraints = false
+        container.addSubview(imageView)
+
+        let overlay = ImageAnalysisOverlayView(frame: .zero)
+        overlay.translatesAutoresizingMaskIntoConstraints = false
+        overlay.trackingImageView = imageView
+        container.addSubview(overlay)
+
+        NSLayoutConstraint.activate([
+            imageView.leadingAnchor.constraint(equalTo: container.leadingAnchor),
+            imageView.trailingAnchor.constraint(equalTo: container.trailingAnchor),
+            imageView.topAnchor.constraint(equalTo: container.topAnchor),
+            imageView.bottomAnchor.constraint(equalTo: container.bottomAnchor),
+            overlay.leadingAnchor.constraint(equalTo: container.leadingAnchor),
+            overlay.trailingAnchor.constraint(equalTo: container.trailingAnchor),
+            overlay.topAnchor.constraint(equalTo: container.topAnchor),
+            overlay.bottomAnchor.constraint(equalTo: container.bottomAnchor)
+        ])
+
+        context.coordinator.imageView = imageView
+        context.coordinator.overlayView = overlay
+        context.coordinator.analyze(image: image)
+        return container
+    }
+
+    func updateNSView(_ nsView: NSView, context: Context) {
+        if context.coordinator.currentImage !== image {
+            context.coordinator.analyze(image: image)
+        }
+    }
+
+    @MainActor
+    final class Coordinator {
+        weak var imageView: NSImageView?
+        weak var overlayView: ImageAnalysisOverlayView?
+        var currentImage: NSImage?
+        private let analyzer = ImageAnalyzer()
+        private var task: Task<Void, Never>?
+
+        func analyze(image: NSImage) {
+            currentImage = image
+            imageView?.image = image
+            overlayView?.analysis = nil
+            task?.cancel()
+            guard ImageAnalyzer.isSupported else { return }
+            task = Task { @MainActor [weak self] in
+                guard let self else { return }
+                let config = ImageAnalyzer.Configuration([.text, .machineReadableCode])
+                if let result = try? await self.analyzer.analyze(image, orientation: .up, configuration: config),
+                   !Task.isCancelled {
+                    self.overlayView?.analysis = result
+                    self.overlayView?.preferredInteractionTypes = .automatic
+                }
+            }
+        }
+    }
+}
+
 private struct PinnedImageContentView: View {
     let image: NSImage
     @State var noteText: String
+    let onLiveTextModeChanged: (Bool) -> Void
     let onOpacityChange: (CGFloat) -> Void
     let onSetZoom: (CGFloat) -> Void
     let onToggleClickThrough: () -> Void
@@ -258,10 +395,12 @@ private struct PinnedImageContentView: View {
     @State private var showNoteEditor: Bool = false
     @State private var showCrispBorder: Bool = true
     @State private var useRoundedCorners: Bool = true
+    @State private var isLiveTextActive: Bool = false
 
     init(
         image: NSImage,
         initialNote: String,
+        onLiveTextModeChanged: @escaping (Bool) -> Void,
         onOpacityChange: @escaping (CGFloat) -> Void,
         onSetZoom: @escaping (CGFloat) -> Void,
         onToggleClickThrough: @escaping () -> Void,
@@ -275,6 +414,7 @@ private struct PinnedImageContentView: View {
         self.image = image
         _noteText = State(initialValue: initialNote)
         _showNoteEditor = State(initialValue: !initialNote.isEmpty)
+        self.onLiveTextModeChanged = onLiveTextModeChanged
         self.onOpacityChange = onOpacityChange
         self.onSetZoom = onSetZoom
         self.onToggleClickThrough = onToggleClickThrough
@@ -291,27 +431,42 @@ private struct PinnedImageContentView: View {
 
         VStack(spacing: 0) {
             ZStack(alignment: .topTrailing) {
-                Image(nsImage: image)
-                    .resizable()
-                    .interpolation(.high)
-                    .aspectRatio(contentMode: .fit)
-                    .clipShape(RoundedRectangle(cornerRadius: radius, style: .continuous))
-                    .overlay(
-                        RoundedRectangle(cornerRadius: radius, style: .continuous)
-                            .strokeBorder(.white.opacity(showCrispBorder ? 0.35 : 0), lineWidth: 1)
-                    )
-                    .onTapGesture(count: 2) {
-                        onClose()
+                Group {
+                    if isLiveTextActive {
+                        PinnedLiveTextOverlay(image: image)
+                    } else {
+                        Image(nsImage: image)
+                            .resizable()
+                            .interpolation(.high)
+                            .aspectRatio(contentMode: .fit)
+                            .onTapGesture(count: 2) {
+                                onClose()
+                            }
                     }
+                }
+                .clipShape(RoundedRectangle(cornerRadius: radius, style: .continuous))
+                .overlay(
+                    RoundedRectangle(cornerRadius: radius, style: .continuous)
+                        .strokeBorder(isLiveTextActive ? .cyan.opacity(0.75) : .white.opacity(showCrispBorder ? 0.35 : 0), lineWidth: isLiveTextActive ? 1.5 : 1)
+                )
 
                 if isHovering {
                     GlassEffectContainer(spacing: 6) {
                         HStack(spacing: 6) {
                             Slider(value: $opacity, in: 0.25...1.0)
-                                .frame(width: 56)
+                                .frame(width: 52)
                                 .onChange(of: opacity) { _, val in
                                     onOpacityChange(CGFloat(val))
                                 }
+
+                            Button {
+                                isLiveTextActive.toggle()
+                                onLiveTextModeChanged(isLiveTextActive)
+                            } label: {
+                                Image(systemName: isLiveTextActive ? "text.viewfinder" : "character.cursor.ibeam")
+                                    .foregroundStyle(isLiveTextActive ? .cyan : .primary)
+                            }
+                            .help(isLiveTextActive ? "退出实况文本划词（恢复拖动）" : "开启实况文本（直接划词复制/点链接）")
 
                             Button {
                                 showNoteEditor.toggle()
@@ -320,22 +475,15 @@ private struct PinnedImageContentView: View {
                             }
                             .help("快捷便签 (Quick Note)")
 
-                            Button {
-                                showCrispBorder.toggle()
-                            } label: {
-                                Image(systemName: "rectangle.dashed")
-                            }
-                            .help("切换 1px 描边")
-
                             Button(action: onAnnotate) {
                                 Image(systemName: "pencil.and.outline")
                             }
                             .help("重新进入标注美化")
 
                             Button(action: onOCR) {
-                                Image(systemName: "text.viewfinder")
+                                Image(systemName: "doc.text.viewfinder")
                             }
-                            .help("离线 OCR")
+                            .help("一键提取全文 OCR")
 
                             Button(action: onCopy) {
                                 Image(systemName: "doc.on.doc")
@@ -375,20 +523,24 @@ private struct PinnedImageContentView: View {
         .onHover { hovering in
             isHovering = hovering
         }
-        // Full 1Capture-Parity Pinned Window Right-Click Context Menu
         .contextMenu {
             Button("复制图片") { onCopy() }
 
             Menu("另存为图片...") {
                 Button("保存为 PNG") { onSaveFormat(.png) }
                 Button("保存为 JPEG") { onSaveFormat(.jpeg) }
+                Button("保存为 HEIC") { onSaveFormat(.heic) }
                 Button("保存为 WebP") { onSaveFormat(.webp) }
             }
 
             Divider()
 
-            Button("离线 OCR 识别文字 / 二维码") { onOCR() }
-            Button("截图翻译（文本 / 图片覆盖模式）") {
+            Button(isLiveTextActive ? "退出实况文本划词模式" : "开启实况文本（直接划词复制 / 点击链接二维码）") {
+                isLiveTextActive.toggle()
+                onLiveTextModeChanged(isLiveTextActive)
+            }
+            Button("离线 OCR 一键提取全文") { onOCR() }
+            Button("离线神经截图翻译（图片覆盖 / 双语文本）") {
                 if let cg = image.cgImage(forProposedRect: nil, context: nil, hints: nil) {
                     ScreenshotTranslationCoordinator.shared.translateAndPresent(cgImage: cg)
                 }

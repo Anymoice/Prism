@@ -61,6 +61,37 @@ public final class PrismSettings {
 
     // MARK: - Mouse Wheel Enhancer Preferences (Mos-Style Independent CGEventTap)
 
+    public struct MouseScrollAppProfile: Codable, Identifiable, Equatable, Sendable {
+        public var id: String { bundleID }
+        public var bundleID: String
+        public var appName: String
+        public var isExcluded: Bool
+        public var speedMultiplier: Double
+        public var smoothOverride: Bool?
+
+        public init(
+            bundleID: String,
+            appName: String,
+            isExcluded: Bool = false,
+            speedMultiplier: Double = 1.0,
+            smoothOverride: Bool? = nil
+        ) {
+            self.bundleID = bundleID
+            self.appName = appName
+            self.isExcluded = isExcluded
+            self.speedMultiplier = speedMultiplier
+            self.smoothOverride = smoothOverride
+        }
+    }
+
+    public enum MouseSideButtonMode: String, CaseIterable, Identifiable, Codable, Sendable {
+        case passthrough = "系统默认（不改写）"
+        case browserBackForward = "后退 / 前进 (⌘[ / ⌘])"
+        case prismCaptureAndClipboard = "侧键4截图 / 侧键5剪贴板"
+
+        public var id: String { rawValue }
+    }
+
     public var mouseScrollReverseVertical: Bool {
         didSet { defaults.set(mouseScrollReverseVertical, forKey: Keys.mouseReverseVertical) }
     }
@@ -81,6 +112,22 @@ public final class PrismSettings {
     }
     public var mouseScrollExcludedBundleIDs: [String] {
         didSet { defaults.set(mouseScrollExcludedBundleIDs, forKey: Keys.mouseExcludedBundleIDs) }
+    }
+    public var mouseScrollShiftHorizontalEnabled: Bool {
+        didSet { defaults.set(mouseScrollShiftHorizontalEnabled, forKey: Keys.mouseShiftHorizontal) }
+    }
+    public var mouseScrollOptionFlywheelEnabled: Bool {
+        didSet { defaults.set(mouseScrollOptionFlywheelEnabled, forKey: Keys.mouseOptionFlywheel) }
+    }
+    public var mouseScrollSideButtonMode: MouseSideButtonMode {
+        didSet { defaults.set(mouseScrollSideButtonMode.rawValue, forKey: Keys.mouseSideButtonMode) }
+    }
+    public var mouseScrollAppProfiles: [MouseScrollAppProfile] {
+        didSet {
+            if let data = try? JSONEncoder().encode(mouseScrollAppProfiles) {
+                defaults.set(data, forKey: Keys.mouseAppProfiles)
+            }
+        }
     }
 
     // MARK: - Onboarding & File Takeover
@@ -199,6 +246,9 @@ public final class PrismSettings {
     public var translationTargetLanguage: TranslationTargetLanguage {
         didSet { defaults.set(translationTargetLanguage.rawValue, forKey: Keys.translationTargetLang) }
     }
+    public var captureCleanDesktopMode: Bool {
+        didSet { defaults.set(captureCleanDesktopMode, forKey: Keys.captureCleanDesktopMode) }
+    }
 
     // MARK: - Wellness & Break Reminder Preferences
 
@@ -229,6 +279,9 @@ public final class PrismSettings {
     }
     public var idleThresholdSeconds: Int {
         didSet { defaults.set(idleThresholdSeconds, forKey: Keys.idleThreshold) }
+    }
+    public var pomodoroDurationMinutes: Int {
+        didSet { defaults.set(pomodoroDurationMinutes, forKey: Keys.pomodoroDuration) }
     }
 
     public var saveDirectoryURL: URL {
@@ -266,6 +319,10 @@ public final class PrismSettings {
         static let mouseSpeed = "prism.mouseScroll.speed"
         static let mouseInertiaDuration = "prism.mouseScroll.inertiaDuration"
         static let mouseExcludedBundleIDs = "prism.mouseScroll.excludedBundleIDs"
+        static let mouseShiftHorizontal = "prism.mouseScroll.shiftHorizontal"
+        static let mouseOptionFlywheel = "prism.mouseScroll.optionFlywheel"
+        static let mouseSideButtonMode = "prism.mouseScroll.sideButtonMode"
+        static let mouseAppProfiles = "prism.mouseScroll.appProfiles"
         static let completedOnboarding = "prism.onboarding.completed"
         static let archiveAction = "prism.archive.doubleClickAction"
         static let stripMacMetadata = "prism.archive.stripMacMetadata"
@@ -293,6 +350,7 @@ public final class PrismSettings {
         static let playShutterSound = "prism.capture.playShutterSound"
         static let screenshotFilePrefix = "prism.capture.filePrefix"
         static let translationTargetLang = "prism.capture.translationTargetLang"
+        static let captureCleanDesktopMode = "prism.capture.cleanDesktopMode"
         static let microBreakInterval = "prism.wellness.microInterval"
         static let microBreakDuration = "prism.wellness.microDuration"
         static let macroBreakInterval = "prism.wellness.macroInterval"
@@ -301,6 +359,7 @@ public final class PrismSettings {
         static let autoDeferMeetings = "prism.wellness.autoDeferMeetings"
         static let appDailyLimits = "prism.wellness.appDailyLimits"
         static let idleThreshold = "prism.wellness.idleThreshold"
+        static let pomodoroDuration = "prism.wellness.pomodoroDuration"
         static let saveDirectory = "prism.general.saveDirectory"
     }
 
@@ -322,6 +381,9 @@ public final class PrismSettings {
             Keys.mouseSpeed: 1.0,
             Keys.mouseInertiaDuration: 0.28,
             Keys.mouseExcludedBundleIDs: [],
+            Keys.mouseShiftHorizontal: true,
+            Keys.mouseOptionFlywheel: true,
+            Keys.mouseSideButtonMode: MouseSideButtonMode.passthrough.rawValue,
             Keys.completedOnboarding: false,
             Keys.archiveAction: ArchiveDoubleClickAction.previewBrowser.rawValue,
             Keys.stripMacMetadata: true,
@@ -354,13 +416,15 @@ public final class PrismSettings {
             Keys.playShutterSound: true,
             Keys.screenshotFilePrefix: "Prism",
             Keys.translationTargetLang: TranslationTargetLanguage.zhCN.rawValue,
+            Keys.captureCleanDesktopMode: false,
             Keys.microBreakInterval: 20,
             Keys.microBreakDuration: 20,
             Keys.macroBreakInterval: 45,
             Keys.macroBreakDuration: 5,
             Keys.strictBreakMode: false,
             Keys.autoDeferMeetings: true,
-            Keys.idleThreshold: 180
+            Keys.idleThreshold: 180,
+            Keys.pomodoroDuration: 25
         ])
 
         self.launchAtLogin = (SMAppService.mainApp.status == .enabled) || defaults.bool(forKey: Keys.launchAtLogin)
@@ -379,6 +443,17 @@ public final class PrismSettings {
         self.mouseScrollSpeed = defaults.double(forKey: Keys.mouseSpeed)
         self.mouseScrollInertiaDuration = defaults.double(forKey: Keys.mouseInertiaDuration)
         self.mouseScrollExcludedBundleIDs = defaults.stringArray(forKey: Keys.mouseExcludedBundleIDs) ?? []
+        self.mouseScrollShiftHorizontalEnabled = defaults.bool(forKey: Keys.mouseShiftHorizontal)
+        self.mouseScrollOptionFlywheelEnabled = defaults.bool(forKey: Keys.mouseOptionFlywheel)
+        self.mouseScrollSideButtonMode = MouseSideButtonMode(
+            rawValue: defaults.string(forKey: Keys.mouseSideButtonMode) ?? ""
+        ) ?? .passthrough
+        if let profileData = defaults.data(forKey: Keys.mouseAppProfiles),
+           let decodedProfiles = try? JSONDecoder().decode([MouseScrollAppProfile].self, from: profileData) {
+            self.mouseScrollAppProfiles = decodedProfiles
+        } else {
+            self.mouseScrollAppProfiles = []
+        }
         self.hasCompletedOnboarding = defaults.bool(forKey: Keys.completedOnboarding)
         self.archiveDoubleClickAction = ArchiveDoubleClickAction(
             rawValue: defaults.string(forKey: Keys.archiveAction) ?? ""
@@ -416,6 +491,7 @@ public final class PrismSettings {
         self.translationTargetLanguage = TranslationTargetLanguage(
             rawValue: defaults.string(forKey: Keys.translationTargetLang) ?? ""
         ) ?? .zhCN
+        self.captureCleanDesktopMode = defaults.bool(forKey: Keys.captureCleanDesktopMode)
         self.microBreakIntervalMinutes = defaults.integer(forKey: Keys.microBreakInterval)
         self.microBreakDurationSeconds = defaults.integer(forKey: Keys.microBreakDuration)
         self.macroBreakIntervalMinutes = defaults.integer(forKey: Keys.macroBreakInterval)
@@ -429,6 +505,7 @@ public final class PrismSettings {
             self.appDailyLimitMinutes = [:]
         }
         self.idleThresholdSeconds = defaults.integer(forKey: Keys.idleThreshold)
+        self.pomodoroDurationMinutes = max(defaults.integer(forKey: Keys.pomodoroDuration), 5)
 
         if let savedPath = defaults.string(forKey: Keys.saveDirectory) {
             self.saveDirectoryURL = URL(fileURLWithPath: savedPath)
