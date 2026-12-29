@@ -878,7 +878,7 @@ private struct HardwareZoomHDRImageContainer: NSViewRepresentable {
 
         private let analyzer = ImageAnalyzer()
         private var analysisTask: Task<Void, Never>?
-        private var observers: [NSObjectProtocol] = []
+        nonisolated(unsafe) private var observers: [NSObjectProtocol] = []
 
         init(parent: HardwareZoomHDRImageContainer) {
             self.parent = parent

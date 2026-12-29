@@ -351,7 +351,7 @@ public enum PDFOperationsService {
         var recognizedLineCount = 0
         for idx in 0..<document.pageCount {
             guard let page = document.page(at: idx) else { continue }
-            var box = page.bounds(for: .mediaBox)
+            let box = page.bounds(for: .mediaBox)
             let pageInfo = [kCGPDFContextMediaBox: NSValue(rect: box)] as CFDictionary
             pdfCtx.beginPDFPage(pageInfo)
 
