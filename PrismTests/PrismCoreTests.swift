@@ -521,7 +521,7 @@ final class PrismCoreTests: XCTestCase {
         XCTAssertEqual(service.items.first?.pinboardTag, "开发")
 
         let formats = ClipboardColorConverter.formats(forHex: "#34C759")
-        XCTAssertTrue(formats.contains(where: { $0.label == "RGB" }))
+        XCTAssertTrue(formats.contains(where: { $0.label == "CSS RGB" }))
         XCTAssertTrue(formats.contains(where: { $0.label == "SwiftUI" }))
 
         XCTAssertNotNil(ClipboardQRGenerator.generateQRImage(from: "https://github.com/Anymoice/Prism", dimension: 128))
