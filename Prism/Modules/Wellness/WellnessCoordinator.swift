@@ -86,6 +86,8 @@ public final class WellnessCoordinator {
     public private(set) var isPomodoroActive: Bool = false
     public private(set) var pomodoroRemainingSeconds: Int = 25 * 60
     public private(set) var completedPomodorosToday: Int = 0
+    public private(set) var todayAppWindowSubtitles: [String: String] = [:]
+    public var focusModeDeferBreaks: Bool = false
     public var onMenuBarTitleChanged: ((String?) -> Void)?
 
     private let db: PrismDatabase
@@ -301,6 +303,10 @@ public final class WellnessCoordinator {
            let bundleID = frontApp.bundleIdentifier {
             let name = frontApp.localizedName ?? bundleID
             let category = Self.classifyAppCategory(bundleID: bundleID, name: name)
+            if PrismSettings.shared.wellnessTrackWindowDomainDetail,
+               let winTitle = Self.readFrontmostWindowSubtitle(pid: frontApp.processIdentifier) {
+                todayAppWindowSubtitles[bundleID] = winTitle
+            }
             recordActiveUsage(
                 bundleID: bundleID,
                 appName: name,
@@ -337,8 +343,28 @@ public final class WellnessCoordinator {
         }
     }
 
+    private static func readFrontmostWindowSubtitle(pid: pid_t) -> String? {
+        guard let infoList = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] else {
+            return nil
+        }
+        for info in infoList {
+            guard let ownerPID = info[kCGWindowOwnerPID as String] as? pid_t,
+                  ownerPID == pid,
+                  let layer = info[kCGWindowLayer as String] as? Int,
+                  layer == 0,
+                  let rawTitle = info[kCGWindowName as String] as? String else {
+                continue
+            }
+            let trimmed = rawTitle.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmed.isEmpty {
+                return String(trimmed.prefix(56))
+            }
+        }
+        return nil
+    }
+
     private func isSmartDNDActive() -> Bool {
-        if ScreenRecorderEngine.shared.isRecording {
+        if focusModeDeferBreaks || ScreenRecorderEngine.shared.isRecording {
             return true
         }
         if PrismSettings.shared.autoDeferBreaksDuringMeetings,
@@ -797,25 +823,44 @@ private struct BreakFullscreenOverlayView: View {
             }
 
             GlassEffectContainer(spacing: 14) {
-                HStack(spacing: 14) {
-                    Button("推迟 5 分钟", action: onSnooze)
-                        .buttonStyle(.glass)
-                        .controlSize(.large)
-
-                    if !settings.strictBreakMode {
-                        Button("结束休息", action: onSkip)
-                            .buttonStyle(.glassProminent)
+                if settings.strictBreakMode && strictCooldownRemaining > 0 {
+                    Text("严格自律模式 · 请闭目远眺 \(strictCooldownRemaining) 秒后可应急推迟")
+                        .font(.subheadline.weight(.medium).monospacedDigit())
+                        .padding(.horizontal, 18)
+                        .padding(.vertical, 10)
+                        .prismClearGlassCapsule()
+                } else {
+                    HStack(spacing: 14) {
+                        Button("推迟 5 分钟", action: onSnooze)
+                            .buttonStyle(.glass)
                             .controlSize(.large)
+
+                        if !settings.strictBreakMode {
+                            Button("结束休息", action: onSkip)
+                                .buttonStyle(.glassProminent)
+                                .controlSize(.large)
+                        }
                     }
                 }
             }
         }
         .padding(48)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .task {
+            if settings.strictBreakMode {
+                strictCooldownRemaining = 10
+                while strictCooldownRemaining > 0 && !Task.isCancelled {
+                    try? await Task.sleep(for: .seconds(1))
+                    strictCooldownRemaining = max(strictCooldownRemaining - 1, 0)
+                }
+            }
+        }
         .onAppear {
             if !reduceMotion {
                 breatheExpanded = true
             }
         }
     }
+
+    @State private var strictCooldownRemaining: Int = 0
 }

@@ -360,6 +360,60 @@ public final class ScreenRecorderEngine: NSObject {
                 try? await Task.sleep(for: .seconds(1))
                 guard let self, self.isRecording, !self.isPaused else { continue }
                 self.elapsedSeconds += 1
+                let limitMins = PrismSettings.shared.recorderAutoStopMinutes
+                if limitMins > 0 && self.elapsedSeconds >= limitMins * 60 {
+                    await self.stopRecording()
+                    break
+                }
+            }
+        }
+    }
+
+    // MARK: - Crash-Safe Orphaned Fragmented .mov Auto-Recovery
+
+    public func scanAndRecoverOrphanedRecordingsOnLaunch() {
+        guard !isRecording else { return }
+        let dir = PrismSettings.shared.saveDirectoryURL
+        guard let files = try? FileManager.default.contentsOfDirectory(at: dir, includingPropertiesForKeys: [.fileSizeKey]) else {
+            return
+        }
+        let orphans = files.filter { url in
+            guard url.path.hasSuffix(".prism-recovery.mov") else { return false }
+            let size = (try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0
+            return size > 16_384
+        }
+        guard !orphans.isEmpty else { return }
+
+        let alert = NSAlert()
+        alert.alertStyle = .informational
+        alert.messageText = "检测到 \(orphans.count) 个未正常结束的防崩溃录屏分片"
+        alert.informativeText = "Prism 在录制时每 2 秒自动落盘防丢分片，是否立即无损封装恢复为 MP4 视频？"
+        alert.addButton(withTitle: "立即无损恢复 MP4")
+        alert.addButton(withTitle: "稍后处理")
+        alert.addButton(withTitle: "删除分片")
+
+        let resp = alert.runModal()
+        if resp == .alertThirdButtonReturn {
+            for url in orphans { try? FileManager.default.removeItem(at: url) }
+            return
+        }
+        guard resp == .alertFirstButtonReturn else { return }
+
+        Task { @MainActor in
+            for orphanURL in orphans {
+                let baseName = orphanURL.lastPathComponent.replacingOccurrences(of: ".prism-recovery.mov", with: "")
+                let recoveredMP4 = dir.appendingPathComponent("\(baseName)-Recovered.mp4")
+                try? FileManager.default.removeItem(at: recoveredMP4)
+                let asset = AVURLAsset(url: orphanURL)
+                if let session = AVAssetExportSession(asset: asset, presetName: AVAssetExportPresetPassthrough) {
+                    do {
+                        try await session.export(to: recoveredMP4, as: .mp4)
+                        try? FileManager.default.removeItem(at: orphanURL)
+                        RecordingTrimStudioCoordinator.shared.openStudio(for: recoveredMP4)
+                    } catch {
+                        NSWorkspace.shared.activateFileViewerSelecting([orphanURL])
+                    }
+                }
             }
         }
     }
@@ -1024,6 +1078,30 @@ private struct RecorderHUDCapsuleView: View {
                 .help("录屏实时画板标注")
 
                 if drawingActive || !recorder.liveAnnotationOverlay.store.strokes.isEmpty {
+                    Button {
+                        PrismSettings.shared.liveDrawingLaserMode.toggle()
+                    } label: {
+                        Image(systemName: PrismSettings.shared.liveDrawingLaserMode ? "wand.and.rays" : "scribble.variable")
+                    }
+                    .buttonStyle(.glass)
+                    .tint(PrismSettings.shared.liveDrawingLaserMode ? .orange : nil)
+                    .controlSize(.small)
+                    .help(PrismSettings.shared.liveDrawingLaserMode ? "激光笔模式：笔迹 2.5 秒自动消散" : "常驻画笔模式：笔迹持续保留")
+
+                    Button {
+                        let palette: [Color] = [.red, .cyan, .yellow, .green]
+                        let cur = recorder.liveAnnotationOverlay.store.activeColor
+                        let nextIdx = ((palette.firstIndex(of: cur) ?? 0) + 1) % palette.count
+                        recorder.liveAnnotationOverlay.store.activeColor = palette[nextIdx]
+                    } label: {
+                        Circle()
+                            .fill(recorder.liveAnnotationOverlay.store.activeColor)
+                            .frame(width: 12, height: 12)
+                    }
+                    .buttonStyle(.glass)
+                    .controlSize(.small)
+                    .help("切换屏幕画笔颜色")
+
                     Button {
                         recorder.liveAnnotationOverlay.clearAllStrokes()
                     } label: {

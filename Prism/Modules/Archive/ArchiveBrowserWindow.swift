@@ -1,4 +1,5 @@
 import AppKit
+import QuickLook
 import SwiftUI
 import UniformTypeIdentifiers
 
@@ -30,9 +31,9 @@ public final class ArchiveCoordinator {
         let view = ArchiveWorkspaceView(initialArchiveURL: archiveURL)
         let controller = NSHostingController(rootView: view)
         let window = NSWindow(contentViewController: controller)
-        window.title = archiveURL?.lastPathComponent ?? "Prism 解压缩、局部提取与加密归档"
+        window.title = archiveURL?.lastPathComponent ?? "Prism 解压缩、空格速览与加密归档"
         window.styleMask = [.titled, .closable, .resizable, .miniaturizable, .fullSizeContentView]
-        window.setContentSize(NSSize(width: 880, height: 570))
+        window.setContentSize(NSSize(width: 900, height: 580))
         window.center()
         openWindows.append(window)
         DockPolicyCoordinator.shared.registerRegularWindow(window)
@@ -49,6 +50,8 @@ public struct ArchiveWorkspaceView: View {
     @State private var showPasswordSheet: Bool = false
     @State private var pendingExtractDestinationChoose: Bool = false
     @State private var pendingSelectiveExtract: Bool = false
+    @State private var pendingTreeListingUnlock: Bool = false
+    @State private var quickLookURL: URL?
 
     @State private var compressWithPassword: Bool = false
     @State private var compressionPassword: String = ""
@@ -94,8 +97,17 @@ public struct ArchiveWorkspaceView: View {
                             .foregroundStyle(.secondary)
 
                         if !node.isDirectory {
-                            Button("预览") {
-                                previewSingleEntry(node, in: archiveURL)
+                            Button {
+                                previewSingleEntry(node, in: archiveURL, useQuickLook: true)
+                            } label: {
+                                Image(systemName: "eye")
+                            }
+                            .buttonStyle(.glass)
+                            .controlSize(.mini)
+                            .help("免全量解压原位 QuickLook 速览 (Space)")
+
+                            Button("打开") {
+                                previewSingleEntry(node, in: archiveURL, useQuickLook: false)
                             }
                             .buttonStyle(.glass)
                             .controlSize(.mini)
@@ -103,10 +115,20 @@ public struct ArchiveWorkspaceView: View {
                     }
                     .padding(.vertical, 2)
                 }
+                .onKeyPress(.space) {
+                    guard let selID = selectedNodeID,
+                          let node = findNode(id: selID, in: nodes),
+                          !node.isDirectory else {
+                        return .ignored
+                    }
+                    previewSingleEntry(node, in: archiveURL, useQuickLook: true)
+                    return .handled
+                }
             } else {
                 dropZoneEmptyState
             }
         }
+        .quickLookPreview($quickLookURL)
         .toolbar {
             ToolbarItemGroup(placement: .primaryAction) {
                 Button {
@@ -120,7 +142,7 @@ public struct ArchiveWorkspaceView: View {
                         Text(fmt.rawValue).tag(fmt)
                     }
                 }
-                .frame(width: 185)
+                .frame(width: 205)
 
                 if targetFormat == .zip {
                     Toggle(isOn: $compressWithPassword) {
@@ -257,7 +279,7 @@ public struct ArchiveWorkspaceView: View {
         VStack(alignment: .leading, spacing: 14) {
             Label("输入压缩包解压密码", systemImage: "key.fill")
                 .font(.headline)
-            Text("检测到此压缩包受密码保护，密码仅在本地内存用于当次解压，不会上传或明文落盘。")
+            Text("检测到此压缩包受密码保护，密码仅在本地内存用于当次解锁/解压，不会上传或明文落盘。")
                 .font(.caption)
                 .foregroundStyle(.secondary)
 
@@ -268,11 +290,15 @@ public struct ArchiveWorkspaceView: View {
                 Spacer()
                 Button("取消") {
                     showPasswordSheet = false
+                    pendingTreeListingUnlock = false
                 }
-                Button("解锁并解压") {
+                Button(pendingTreeListingUnlock ? "解锁目录结构" : "解锁并解压") {
                     showPasswordSheet = false
                     guard let url = currentArchiveURL else { return }
-                    if pendingSelectiveExtract {
+                    if pendingTreeListingUnlock {
+                        pendingTreeListingUnlock = false
+                        loadArchiveEntries(url, providedPassword: archivePassword)
+                    } else if pendingSelectiveExtract {
                         extractSelected(url, providedPassword: archivePassword)
                     } else {
                         extractAll(url, chooseDestination: pendingExtractDestinationChoose, providedPassword: archivePassword)
@@ -320,10 +346,10 @@ public struct ArchiveWorkspaceView: View {
                 .font(.system(size: 56))
                 .foregroundStyle(.cyan)
 
-            Text("拖入压缩包/分卷 (.001) 免解压浏览，或拖入任意文件清净/加密打包")
+            Text("拖入压缩包/分卷 (.001) 免解压浏览（空格键 QuickLook 速览），或拖入任意文件清净打包")
                 .font(.title3.weight(.semibold))
 
-            Text("支持勾选局部提取 · 支持密码加密 ZIP 解锁与打包 · 自动修复 Windows GBK 乱码 · 防路径穿越与解压炸弹")
+            Text("原生 libarchive C 流式引擎 · 支持 ZIP / 7Z / RAR5 / TAR.XZ / AAR · 自动解码 GB18030 中文 · 防路径穿越与解压炸弹")
                 .font(.caption)
                 .foregroundStyle(.secondary)
 
@@ -361,17 +387,34 @@ public struct ArchiveWorkspaceView: View {
         }
     }
 
-    private func loadArchiveEntries(_ url: URL) {
+    private func findNode(id: ArchiveEntryNode.ID, in list: [ArchiveEntryNode]) -> ArchiveEntryNode? {
+        for item in list {
+            if item.id == id { return item }
+            if let kids = item.children, let found = findNode(id: id, in: kids) {
+                return found
+            }
+        }
+        return nil
+    }
+
+    private func loadArchiveEntries(_ url: URL, providedPassword: String? = nil) {
         isBusy = true
         checkedEntryPaths.removeAll()
-        archivePassword = ""
+        if providedPassword == nil {
+            archivePassword = ""
+        }
         isEncryptedArchive = ArchiveEngine.isArchiveEncrypted(url)
-        statusMessage = "正在读取归档目录结构..."
+        statusMessage = "正在通过 libarchive C 引擎读取归档目录结构..."
         Task { @MainActor in
             do {
-                nodes = try await ArchiveEngine.listEntries(in: url)
-                let encTip = isEncryptedArchive ? "（加密归档，解压时将提示输入密码）" : ""
+                nodes = try await ArchiveEngine.listEntries(in: url, password: providedPassword)
+                let encTip = isEncryptedArchive ? "（加密归档 · 按空格键可单文件速览）" : "（选中文件按空格键可免全量解压 QuickLook 速览）"
                 statusMessage = "免解压载入完成，共 \(nodes.count) 个顶层项\(encTip)"
+            } catch ArchiveEngine.EngineError.passwordRequired, ArchiveEngine.EngineError.wrongPassword {
+                isEncryptedArchive = true
+                pendingTreeListingUnlock = true
+                statusMessage = "此归档连同文件名目录已加密，请输入密码解锁目录结构"
+                showPasswordSheet = true
             } catch {
                 statusMessage = error.localizedDescription
             }
@@ -382,6 +425,7 @@ public struct ArchiveWorkspaceView: View {
     private func extractAll(_ url: URL, chooseDestination: Bool, providedPassword: String? = nil) {
         let pwd = providedPassword ?? (archivePassword.isEmpty ? nil : archivePassword)
         if isEncryptedArchive && (pwd == nil || pwd?.isEmpty == true) {
+            pendingTreeListingUnlock = false
             pendingSelectiveExtract = false
             pendingExtractDestinationChoose = chooseDestination
             showPasswordSheet = true
@@ -412,6 +456,7 @@ public struct ArchiveWorkspaceView: View {
                 NSWorkspace.shared.activateFileViewerSelecting([outURL])
             } catch ArchiveEngine.EngineError.passwordRequired, ArchiveEngine.EngineError.wrongPassword {
                 statusMessage = "需要正确密码才能解压"
+                pendingTreeListingUnlock = false
                 pendingSelectiveExtract = false
                 pendingExtractDestinationChoose = chooseDestination
                 showPasswordSheet = true
@@ -426,6 +471,7 @@ public struct ArchiveWorkspaceView: View {
         guard !checkedEntryPaths.isEmpty else { return }
         let pwd = providedPassword ?? (archivePassword.isEmpty ? nil : archivePassword)
         if isEncryptedArchive && (pwd == nil || pwd?.isEmpty == true) {
+            pendingTreeListingUnlock = false
             pendingSelectiveExtract = true
             showPasswordSheet = true
             return
@@ -452,6 +498,7 @@ public struct ArchiveWorkspaceView: View {
                 statusMessage = "已局部提取 \(targets.count) 项到 \(out.lastPathComponent)"
                 NSWorkspace.shared.activateFileViewerSelecting([out])
             } catch ArchiveEngine.EngineError.passwordRequired, ArchiveEngine.EngineError.wrongPassword {
+                pendingTreeListingUnlock = false
                 pendingSelectiveExtract = true
                 showPasswordSheet = true
             } catch {
@@ -461,7 +508,7 @@ public struct ArchiveWorkspaceView: View {
         }
     }
 
-    private func previewSingleEntry(_ node: ArchiveEntryNode, in archiveURL: URL) {
+    private func previewSingleEntry(_ node: ArchiveEntryNode, in archiveURL: URL, useQuickLook: Bool) {
         isBusy = true
         Task { @MainActor in
             defer { isBusy = false }
@@ -471,9 +518,15 @@ public struct ArchiveWorkspaceView: View {
                 password: archivePassword.isEmpty ? nil : archivePassword
             ) else {
                 if isEncryptedArchive && archivePassword.isEmpty {
+                    pendingTreeListingUnlock = false
                     pendingSelectiveExtract = false
                     showPasswordSheet = true
                 }
+                return
+            }
+
+            if useQuickLook {
+                quickLookURL = tempURL
                 return
             }
 

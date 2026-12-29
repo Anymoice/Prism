@@ -60,6 +60,9 @@ public struct PDFToolkitWorkspaceView: View {
     @State private var decryptKnownPassword: String = ""
     @State private var showSplitSheet: Bool = false
     @State private var showSignatureSheet: Bool = false
+    @State private var showAISummarySheet: Bool = false
+    @State private var aiSummaryText: String = ""
+    @State private var isGeneratingAISummary: Bool = false
     @State private var splitStartPage: Int = 1
     @State private var splitEndPage: Int = 1
     @State private var statusBanner: String?
@@ -160,6 +163,23 @@ public struct PDFToolkitWorkspaceView: View {
                     }
                     .disabled(pdfDocument == nil || isDocumentLocked)
 
+                    Button("批量加盖页脚页码 (第 X / N 页)") {
+                        runStampPageNumbers()
+                    }
+                    .disabled(pdfDocument == nil || isDocumentLocked)
+
+                    Divider()
+
+                    Button("标记所选敏感文字为涂黑脱敏") {
+                        markSelectedTextRedaction()
+                    }
+                    .disabled(pdfDocument == nil || isDocumentLocked)
+
+                    Button("导出彻底物理脱敏 PDF (销毁底层文字流)...") {
+                        runPhysicalRedactionExport()
+                    }
+                    .disabled(pdfDocument == nil || isDocumentLocked)
+
                     Divider()
 
                     Menu("离线压缩瘦身导出") {
@@ -191,6 +211,9 @@ public struct PDFToolkitWorkspaceView: View {
 
                     Divider()
 
+                    Button("端侧离线 AI 提炼文档核心要点...") { runOfflineAISummary() }
+                        .disabled(pdfDocument == nil || isDocumentLocked)
+
                     Button("扫描件离线 OCR 提取全文...") { runFullDocumentOCR() }
                         .disabled(pdfDocument == nil || isDocumentLocked)
 
@@ -213,6 +236,9 @@ public struct PDFToolkitWorkspaceView: View {
         }
         .sheet(isPresented: $showSplitSheet) {
             splitSheetView
+        }
+        .sheet(isPresented: $showAISummarySheet) {
+            aiSummarySheetView
         }
         .sheet(isPresented: $showSignatureSheet) {
             SignaturePadSheet(
@@ -574,10 +600,24 @@ public struct PDFToolkitWorkspaceView: View {
                 }
 
                 Button {
+                    markSelectedTextRedaction()
+                } label: {
+                    Label("涂黑脱敏", systemImage: "eye.slash.fill")
+                }
+                .help("涂黑所选文字，配合「导出彻底物理脱敏 PDF」永久抹除底层文字流")
+
+                Button {
                     runAutoCropMargins()
                 } label: {
                     Label("裁白边", systemImage: "crop")
                 }
+
+                Button {
+                    runOfflineAISummary()
+                } label: {
+                    Label("AI 摘要", systemImage: "sparkles")
+                }
+                .help("100% 端侧离线提炼 PDF 核心要点")
 
                 Divider().frame(height: 14)
 
@@ -621,7 +661,7 @@ public struct PDFToolkitWorkspaceView: View {
                 .foregroundStyle(.cyan)
             Text("拖入 PDF 文档阅读批注/密码解锁，或使用上方工具箱合并/图片转 PDF")
                 .font(.title3.weight(.semibold))
-            Text("100% 原生 PDFKit · 支持密码解锁与移除密码导出、拖拽缩略图重排、一键裁白边、批注签名防篡改固化与双层 OCR")
+            Text("100% 原生 PDFKit · 物理涂黑脱敏 · 密码解锁与移除 · 缩略图拖拽重排 · 端侧离线 AI 要点提炼 · 双层可搜索 OCR")
                 .font(.caption)
                 .foregroundStyle(.secondary)
             GlassEffectContainer(spacing: 12) {
@@ -640,6 +680,54 @@ public struct PDFToolkitWorkspaceView: View {
     }
 
     // MARK: - Sheets & Actions
+
+    private var aiSummarySheetView: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            HStack {
+                Label(
+                    PrismOnDeviceAIService.isAppleIntelligenceAvailable
+                        ? "Apple Intelligence 端侧离线 PDF 要点提炼"
+                        : "端侧离线 NaturalLanguage 文档核心摘要",
+                    systemImage: "sparkles"
+                )
+                .font(.headline)
+                Spacer()
+                if isGeneratingAISummary {
+                    ProgressView().controlSize(.small)
+                }
+            }
+
+            ScrollView {
+                Text(aiSummaryText.isEmpty ? "正在本机离线分析全书页面与关键句..." : aiSummaryText)
+                    .font(.body)
+                    .textSelection(.enabled)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(12)
+            }
+            .frame(minHeight: 220)
+            .background(RoundedRectangle(cornerRadius: 10).fill(Color.primary.opacity(0.05)))
+
+            HStack {
+                Text("全程 100% 离线本机运算，文档内容绝不上传云端")
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+                Spacer()
+                Button("复制摘要") {
+                    NSPasteboard.general.clearContents()
+                    NSPasteboard.general.setString(aiSummaryText, forType: .string)
+                    statusBanner = "已复制 PDF 离线摘要"
+                }
+                .disabled(aiSummaryText.isEmpty)
+
+                Button("关闭") {
+                    showAISummarySheet = false
+                }
+                .buttonStyle(.borderedProminent)
+            }
+        }
+        .padding(20)
+        .frame(width: 500, height: 360)
+    }
 
     private var encryptSheetView: some View {
         VStack(alignment: .leading, spacing: 14) {
@@ -705,6 +793,56 @@ public struct PDFToolkitWorkspaceView: View {
         }
         .padding(20)
         .frame(width: 400)
+    }
+
+    private func markSelectedTextRedaction() {
+        guard let pdfView = bridge.pdfView,
+              let selection = pdfView.currentSelection else {
+            statusBanner = "请先在正文中划选敏感文字，再点击「涂黑脱敏」"
+            return
+        }
+        let marked = PDFOperationsService.markSelectionForRedaction(selection)
+        pdfView.clearSelection()
+        thumbnailRevision += 1
+        statusBanner = "已涂黑标记 \(marked) 处敏感文本（使用工具箱「导出彻底物理脱敏 PDF」可销毁底层文字）"
+    }
+
+    private func runPhysicalRedactionExport() {
+        guard let doc = pdfDocument, !isDocumentLocked else { return }
+        let save = NSSavePanel()
+        save.allowedContentTypes = [.pdf]
+        let base = documentURL?.deletingPathExtension().lastPathComponent ?? "Document"
+        save.nameFieldStringValue = "\(base)-Redacted.pdf"
+        guard save.runModal() == .OK, let outURL = save.url else { return }
+
+        let result = PDFOperationsService.exportPhysicallyRedactedPDF(document: doc, outputURL: outURL)
+        if result.success {
+            statusBanner = "已物理销毁 \(result.redactedPages) 页底层脱敏文字并导出 \(outURL.lastPathComponent)"
+            NSWorkspace.shared.activateFileViewerSelecting([outURL])
+        } else {
+            statusBanner = "物理脱敏导出失败"
+        }
+    }
+
+    private func runStampPageNumbers() {
+        guard let doc = pdfDocument, !isDocumentLocked else { return }
+        let count = PDFOperationsService.stampPageNumbers(document: doc)
+        bridge.pdfView?.layoutDocumentView()
+        thumbnailRevision += 1
+        statusBanner = "已为全部 \(count) 页批量加盖页脚页码"
+    }
+
+    private func runOfflineAISummary() {
+        guard let doc = pdfDocument, !isDocumentLocked else { return }
+        aiSummaryText = ""
+        isGeneratingAISummary = true
+        showAISummarySheet = true
+        Task { @MainActor in
+            let fullText = await PDFOperationsService.recognizeAllPagesText(document: doc)
+            let summary = await PrismOnDeviceAIService.summarizeOffline(fullText, maxSentences: 6)
+            self.aiSummaryText = summary
+            self.isGeneratingAISummary = false
+        }
     }
 
     private func pickPDFFile() {

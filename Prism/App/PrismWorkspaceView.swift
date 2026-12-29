@@ -198,6 +198,13 @@ public struct PrismWorkspaceView: View {
 
                     HStack(spacing: 18) {
                         Toggle("5x 放大镜坐标与色值 (C 键切换)", isOn: $settings.showCaptureMagnifierLoupe)
+                        Toggle("左下角快速预览卡", isOn: $settings.showCaptureQuickAccessOverlay)
+                        Toggle("保留 7 天暂存画廊", isOn: $settings.keepCaptureHistoryGallery)
+                        Toggle("重启恢复桌面贴图", isOn: $settings.restorePinnedImagesOnLaunch)
+                    }
+                    .font(.subheadline)
+
+                    HStack(spacing: 18) {
                         Toggle("纯净壁纸桌面模式", isOn: $settings.captureCleanDesktopMode)
                         Toggle("截图快门提示音", isOn: $settings.playCaptureShutterSound)
                         Toggle("默认 1px 描边", isOn: $settings.screenshotOnePixelBorder)
@@ -216,9 +223,16 @@ public struct PrismWorkspaceView: View {
                             Button {
                                 ScreenshotCoordinator.shared.startCapture(mode: .interactiveArea)
                             } label: {
-                                Label("全能框选 (16项标注/标尺/长截图)", systemImage: "crop")
+                                Label("全能框选 (曲线箭头/表格提取/长截图)", systemImage: "crop")
                             }
                             .buttonStyle(.glassProminent)
+
+                            Button {
+                                CaptureHistoryManager.shared.openGalleryWindow()
+                            } label: {
+                                Label("最近截图画廊 (\(CaptureHistoryManager.shared.records.count))", systemImage: "photo.stack")
+                            }
+                            .buttonStyle(.glass)
 
                             Button {
                                 ScreenshotCoordinator.shared.startCapture(mode: .interactiveTranslate)
@@ -244,7 +258,7 @@ public struct PrismWorkspaceView: View {
                             Button {
                                 ScreenshotCoordinator.shared.presentStitchStudioFromFilePicker()
                             } label: {
-                                Label("多图横纵拼接 / 转 PDF", systemImage: "rectangle.split.2x1")
+                                Label("多图拼接 / 转 PDF", systemImage: "rectangle.split.2x1")
                             }
                             .buttonStyle(.glass)
                         }
@@ -420,8 +434,12 @@ public struct PrismWorkspaceView: View {
                 moduleSwitchRow("8. 屏幕使用时间、每日限额提醒与专注番茄钟", subtitle: "支持 30 秒批处理低功耗落盘、日/周图表、45+5 护眼遮罩与本地 CSV/JSON 导出", isOn: $settings.isWellnessEnabled)
             }
 
-            Section("剪贴板本地加密与解压缩偏好") {
+            Section("剪贴板本地加密、内联短语与解压缩偏好") {
                 Toggle("使用 AES-256-GCM 加密存储本地剪贴板文本、图片与富文本（密钥存于本机钥匙串）", isOn: $settings.clipboardLocalEncryptionEnabled)
+                Toggle("全局 ;关键字 内联快捷短语自动展开（无需打开剪贴板面板）", isOn: $settings.clipboardInlineSnippetExpansionEnabled)
+                    .onChange(of: settings.clipboardInlineSnippetExpansionEnabled) { _, _ in
+                        ClipboardService.shared.syncRunningState()
+                    }
                 HStack {
                     Text("提示：在「系统设置 → 隐私与安全性 → 从其他 App 粘贴」中设为「始终允许」可彻底免弹窗")
                         .font(.caption)
@@ -439,6 +457,29 @@ public struct PrismWorkspaceView: View {
                 }
                 Toggle("创建压缩包时默认剔除 .DS_Store 与 __MACOSX 隐藏文件", isOn: $settings.stripMacMetadataOnCompress)
             }
+
+            Section("加密配置备份与跨 Mac 迁移 (.prismbackup)") {
+                HStack(spacing: 12) {
+                    Button {
+                        workspaceBackupMessage = PrismBackupService.runInteractiveExport()
+                    } label: {
+                        Label("导出加密配置备份 (.prismbackup)...", systemImage: "square.and.arrow.up.on.square")
+                    }
+
+                    Button {
+                        workspaceBackupMessage = PrismBackupService.runInteractiveImport()
+                    } label: {
+                        Label("从备份恢复设置与短语库...", systemImage: "arrow.down.doc")
+                    }
+
+                    Spacer()
+                }
+                if let workspaceBackupMessage {
+                    Text(workspaceBackupMessage)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+            }
         }
         .formStyle(.grouped)
         .task {
@@ -446,6 +487,8 @@ public struct PrismWorkspaceView: View {
             await permissions.probeScreenCaptureLive()
         }
     }
+
+    @State private var workspaceBackupMessage: String?
 
     @ViewBuilder
     private var softwareUpdateSectionContent: some View {
@@ -458,24 +501,30 @@ public struct PrismWorkspaceView: View {
             VStack(alignment: .leading, spacing: 2) {
                 Text("Prism（棱镜） v\(updater.currentVersion) (Build \(updater.currentBuildNumber))")
                     .font(.headline)
-                Text("macOS 26+/27 原生 Liquid Glass 八合一效率套件 · 支持一键静默覆盖更新")
+                Text("macOS 26+/27 原生 Liquid Glass 八合一效率套件 · 支持 SHA-256 校验与独立进程无感覆盖更新")
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }
 
             Spacer()
 
-            Toggle("自动检查", isOn: Bindable(updater).autoCheckEnabled)
-                .toggleStyle(.switch)
-                .controlSize(.small)
+            Button("仅检查") {
+                Task { await updater.checkForUpdates(userInitiated: true, installImmediatelyIfFound: false) }
+            }
 
             Button {
-                Task { await updater.checkForUpdates(userInitiated: true) }
+                Task { await updater.checkForUpdates(userInitiated: true, installImmediatelyIfFound: true) }
             } label: {
-                Label("检查更新", systemImage: "arrow.triangle.2.circlepath")
+                Label("检查并自动覆盖更新", systemImage: "arrow.triangle.2.circlepath")
             }
             .buttonStyle(.borderedProminent)
         }
+
+        HStack(spacing: 24) {
+            Toggle("启动及每 6 小时自动检查新版本", isOn: Bindable(updater).autoCheckEnabled)
+            Toggle("发现新版本时后台自动下载、校验并覆盖安装重启", isOn: Bindable(updater).autoInstallEnabled)
+        }
+        .font(.subheadline)
 
         switch updater.state {
         case .idle:
@@ -528,23 +577,30 @@ public struct PrismWorkspaceView: View {
                 }
             }
             .padding(.vertical, 4)
-        case .downloading(_, let release):
+        case .downloading(let progress, let release):
+            VStack(alignment: .leading, spacing: 5) {
+                ProgressView(value: progress)
+                Text("正在下载 Prism-\(release.tagName).dmg (\(Int(progress * 100))%)...")
+                    .font(.caption.monospacedDigit())
+                    .foregroundStyle(.secondary)
+            }
+        case .verifying(let release):
             HStack(spacing: 8) {
                 ProgressView().controlSize(.small)
-                Text("正在下载 Prism-\(release.tagName).dmg 并自动解除隔离属性...")
+                Text("正在对 Prism-\(release.tagName).dmg 执行 SHA-256 密码学完整性校验...")
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }
         case .installing(let release):
             HStack(spacing: 8) {
                 ProgressView().controlSize(.small)
-                Text("正在静默挂载并替换安装 Prism \(release.tagName)，即将自动重启生效...")
+                Text("正在通过独立守护脚本原子覆盖安装 Prism \(release.tagName) 并清除隔离属性，即将自动重启生效...")
                     .font(.caption.weight(.medium))
                     .foregroundStyle(.blue)
             }
         case .downloaded(let localDMG, let release):
             HStack {
-                Label("已下载 Prism-\(release.tagName).dmg", systemImage: "checkmark.seal.fill")
+                Label("已下载并校验 Prism-\(release.tagName).dmg", systemImage: "checkmark.seal.fill")
                     .font(.caption.weight(.medium))
                     .foregroundStyle(.green)
                 Spacer()

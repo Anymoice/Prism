@@ -1,5 +1,6 @@
 import AppKit
 import CoreGraphics
+import CryptoKit
 import Foundation
 import XCTest
 @testable import Prism
@@ -382,7 +383,219 @@ final class PrismCoreTests: XCTestCase {
         XCTAssertEqual(PrismURLRouter.parseAction(from: URL(string: "prism://translate")!), .captureTranslate)
         XCTAssertEqual(PrismURLRouter.parseAction(from: URL(string: "prism://scroll/toggle")!), .toggleMouseScroll)
         XCTAssertEqual(PrismURLRouter.parseAction(from: URL(string: "prism://pomodoro")!), .togglePomodoro)
+        XCTAssertEqual(PrismURLRouter.parseAction(from: URL(string: "prism://gallery")!), .openCaptureGallery)
+        XCTAssertEqual(PrismURLRouter.parseAction(from: URL(string: "prism://update")!), .checkAndInstallUpdate)
         XCTAssertEqual(PrismURLRouter.parseAction(from: URL(string: "prism://settings")!), .openWorkspace(.settings))
         XCTAssertNil(PrismURLRouter.parseAction(from: URL(string: "https://example.com")!))
+    }
+
+    func testAutoUpdaterSHA256Ed25519AndOverwriteScriptGeneration() throws {
+        let payload = Data("Prism-v1.2.0-DMG-Binary-Payload".utf8)
+        let digestHex = SHA256.hash(data: payload).map { String(format: "%02x", $0) }.joined()
+        let shaFileText = "\(digestHex)  Prism.dmg\n"
+
+        XCTAssertEqual(GitHubUpdateChecker.parseFirstSHA256Hex(from: shaFileText), digestHex)
+        XCTAssertTrue(GitHubUpdateChecker.verifySHA256(fileData: payload, expectedHex: digestHex))
+        XCTAssertFalse(GitHubUpdateChecker.verifySHA256(fileData: Data("tampered".utf8), expectedHex: digestHex))
+
+        let privKey = Curve25519.Signing.PrivateKey()
+        let pubB64 = privKey.publicKey.rawRepresentation.base64EncodedString()
+        let sigB64 = try privKey.signature(for: payload).base64EncodedString()
+        XCTAssertTrue(
+            GitHubUpdateChecker.verifyEd25519Signature(
+                payload: payload,
+                signatureBase64: sigB64,
+                publicKeyBase64: pubB64
+            )
+        )
+        XCTAssertFalse(
+            GitHubUpdateChecker.verifyEd25519Signature(
+                payload: Data("tampered".utf8),
+                signatureBase64: sigB64,
+                publicKeyBase64: pubB64
+            )
+        )
+
+        // Running inside read-only DMG volume or AppTranslocation automatically targets /Applications/Prism.app
+        XCTAssertEqual(
+            GitHubUpdateChecker.resolveTargetInstallAppURL(
+                currentBundleURL: URL(fileURLWithPath: "/Volumes/Prism/Prism.app")
+            ).path,
+            "/Applications/Prism.app"
+        )
+        XCTAssertEqual(
+            GitHubUpdateChecker.resolveTargetInstallAppURL(
+                currentBundleURL: URL(fileURLWithPath: "/private/var/folders/xx/AppTranslocation/ABC/d/Prism.app")
+            ).path,
+            "/Applications/Prism.app"
+        )
+        XCTAssertEqual(
+            GitHubUpdateChecker.resolveTargetInstallAppURL(
+                currentBundleURL: URL(fileURLWithPath: "/Users/demo/Applications/Prism.app")
+            ).path,
+            "/Users/demo/Applications/Prism.app"
+        )
+
+        let script = GitHubUpdateChecker.buildOverwriteInstallerScript(
+            stagedAppPath: "/tmp/PrismUpdateStage/Prism.app",
+            targetAppPath: "/Applications/Prism.app",
+            waitingForPID: 42424
+        )
+        XCTAssertTrue(script.contains("OLD_PID=42424"))
+        XCTAssertTrue(script.contains("com.apple.quarantine"))
+        XCTAssertTrue(script.contains("/usr/bin/open \"$TARGET\""))
+    }
+
+    func testPrismBackupServiceEncryptedRoundTripAndWrongPassphrase() throws {
+        let payload = PrismBackupService.BackupPayload(
+            exportedAt: Date(timeIntervalSince1970: 1_767_100_000),
+            appVersion: "1.2.0",
+            defaultsEntries: [
+                "prism.mouse.smooth": .bool(true),
+                "prism.recorder.fps": .int(60)
+            ],
+            snippets: [
+                PrismBackupService.SnippetDTO(
+                    id: "s1",
+                    title: "签名",
+                    keyword: "sig",
+                    content: "Best regards, Prism",
+                    updatedAt: 1_767_100_000
+                )
+            ],
+            pinnedTexts: []
+        )
+
+        let encrypted = try PrismBackupService.encodeEncryptedBackup(payload, passphrase: "correct-horse-battery")
+        let restored = try PrismBackupService.decodeEncryptedBackup(encrypted, passphrase: "correct-horse-battery")
+        XCTAssertEqual(restored.appVersion, "1.2.0")
+        XCTAssertEqual(restored.defaultsEntries["prism.recorder.fps"], .int(60))
+        XCTAssertEqual(restored.snippets.first?.keyword, "sig")
+
+        XCTAssertThrowsError(
+            try PrismBackupService.decodeEncryptedBackup(encrypted, passphrase: "wrong-password")
+        )
+    }
+
+    func testOnDeviceAITableGridReconstructionMarkdownAndCSV() {
+        let cells: [(String, CGRect)] = [
+            ("模块", CGRect(x: 0.05, y: 0.10, width: 0.15, height: 0.05)),
+            ("状态", CGRect(x: 0.45, y: 0.10, width: 0.15, height: 0.05)),
+            ("延迟", CGRect(x: 0.78, y: 0.10, width: 0.15, height: 0.05)),
+            ("截图", CGRect(x: 0.05, y: 0.24, width: 0.15, height: 0.05)),
+            ("原生完成", CGRect(x: 0.45, y: 0.24, width: 0.18, height: 0.05)),
+            ("12ms", CGRect(x: 0.78, y: 0.24, width: 0.15, height: 0.05))
+        ]
+        let table = PrismOnDeviceAIService.reconstructTableGrid(cells: cells)
+        XCTAssertEqual(table.rowCount, 2)
+        XCTAssertEqual(table.columnCount, 3)
+        XCTAssertTrue(table.markdown.contains("| 模块 | 状态 | 延迟 |"))
+        XCTAssertTrue(table.markdown.contains("| 截图 | 原生完成 | 12ms |"))
+        XCTAssertTrue(table.csv.contains("模块,状态,延迟"))
+    }
+
+    func testClipboardLazyPayloadDeferralPinboardQRAndColorFormats() {
+        let memDB = PrismDatabase.makeInMemoryForTesting()
+        let service = ClipboardService(database: memDB)
+
+        let hugeText = String(repeating: "PrismSwift6LiquidGlass-", count: 220) // > 4.8 KB (> 2400 chars)
+        service.recordEntry(
+            kind: .text,
+            textContent: hugeText,
+            previewTitle: "Huge Payload",
+            mediaPath: nil,
+            hashInput: Data(hugeText.utf8),
+            sourceBundleID: "com.apple.Terminal",
+            sourceAppName: "Terminal"
+        )
+
+        guard let item = service.items.first else {
+            XCTFail("Expected recorded clipboard item")
+            return
+        }
+        XCTAssertTrue(item.hasDeferredPayload)
+        XCTAssertNil(item.textContent)
+        XCTAssertEqual(service.loadFullText(for: item), hugeText)
+
+        service.setPinboardTag(item, tag: "开发")
+        XCTAssertEqual(service.items.first?.pinboardTag, "开发")
+
+        let formats = ClipboardColorConverter.formats(forHex: "#34C759")
+        XCTAssertTrue(formats.contains(where: { $0.label == "RGB" }))
+        XCTAssertTrue(formats.contains(where: { $0.label == "SwiftUI" }))
+
+        XCTAssertNotNil(ClipboardQRGenerator.generateQRImage(from: "https://github.com/Anymoice/Prism", dimension: 128))
+    }
+
+    func testLibArchiveCBridgeDirectInspectionAndStreamingExtract() throws {
+        XCTAssertTrue(LibArchiveCBridge.isAvailable)
+        let tempRoot = URL(fileURLWithPath: NSTemporaryDirectory())
+            .appendingPathComponent("PrismLibArchiveTest-\(UUID().uuidString)", isDirectory: true)
+        let srcDir = tempRoot.appendingPathComponent("SamplePkg", isDirectory: true)
+        let outDir = tempRoot.appendingPathComponent("Extracted", isDirectory: true)
+        let zipURL = tempRoot.appendingPathComponent("SamplePkg.zip")
+        defer { try? FileManager.default.removeItem(at: tempRoot) }
+
+        try FileManager.default.createDirectory(at: srcDir, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: outDir, withIntermediateDirectories: true)
+        let helloURL = srcDir.appendingPathComponent("hello.txt")
+        try "Hello libarchive C streaming!".write(to: helloURL, atomically: true, encoding: .utf8)
+
+        let ditto = Process()
+        ditto.executableURL = URL(fileURLWithPath: "/usr/bin/ditto")
+        ditto.arguments = ["-c", "-k", "--keepParent", srcDir.path, zipURL.path]
+        try ditto.run()
+        ditto.waitUntilExit()
+        XCTAssertEqual(ditto.terminationStatus, 0)
+
+        let (entries, encrypted) = try LibArchiveCBridge.inspectArchive(path: zipURL.path)
+        XCTAssertFalse(encrypted)
+        XCTAssertTrue(entries.contains(where: { $0.path.hasSuffix("hello.txt") }))
+
+        try LibArchiveCBridge.extractArchiveStreaming(path: zipURL.path, destinationDir: outDir)
+        let extractedFile = outDir.appendingPathComponent("SamplePkg/hello.txt")
+        let content = try String(contentsOf: extractedFile, encoding: .utf8)
+        XCTAssertEqual(content, "Hello libarchive C streaming!")
+    }
+
+    func testImageViewerHistogramAndMouseHIDDeviceOverride() {
+        guard let ctx = CGContext(
+            data: nil, width: 32, height: 32, bitsPerComponent: 8, bytesPerRow: 0,
+            space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+        ) else {
+            XCTFail("Failed to create CGContext")
+            return
+        }
+        ctx.setFillColor(CGColor(red: 0.2, green: 0.6, blue: 0.9, alpha: 1.0))
+        ctx.fill(CGRect(x: 0, y: 0, width: 32, height: 32))
+        guard let cg = ctx.makeImage() else {
+            XCTFail("Failed to create CGImage")
+            return
+        }
+
+        let hist = ImageHistogramData.compute(from: cg, bins: 64)
+        XCTAssertEqual(hist.luminance.count, 64)
+        var adj = ImageQuickAdjustments()
+        adj.exposureEV = 0.5
+        adj.contrast = 1.1
+        XCTAssertNotNil(ImageQuickAdjustments.render(cgImage: cg, adjustments: adj))
+
+        let devProfile = PrismSettings.MouseHIDDeviceProfile(
+            deviceKey: "046D:C52B",
+            productName: "Logitech MX Master",
+            reverseVertical: false,
+            speedMultiplier: 2.0
+        )
+        let cfg = MouseScrollConfigSnapshot(
+            isEnabled: true,
+            isPaused: false,
+            reverseVertical: true,
+            stepSize: 30,
+            speed: 1.0,
+            activeDeviceProfile: devProfile
+        )
+        let impulse = MouseScrollMath.computeImpulse(rawDeltaY: 1.0, rawDeltaX: 0, config: cfg)
+        // Device profile overrides reverseVertical to false (+1) and speedMultiplier to 2.0 -> +60.0
+        XCTAssertEqual(impulse?.dy ?? 0, 60.0, accuracy: 0.01)
     }
 }

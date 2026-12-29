@@ -78,6 +78,7 @@ public final class PrismDatabase: @unchecked Sendable {
         """)
         execute("ALTER TABLE clipboard_items ADD COLUMN rtf_path TEXT;")
         execute("ALTER TABLE clipboard_items ADD COLUMN ocr_text TEXT;")
+        execute("ALTER TABLE clipboard_items ADD COLUMN pinboard_tag TEXT;")
     }
 
     public func execute(_ sql: String) {

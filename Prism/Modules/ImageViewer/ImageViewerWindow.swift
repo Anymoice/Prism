@@ -1,8 +1,112 @@
 import AppKit
+import CoreImage
 import ImageIO
 import SwiftUI
 import UniformTypeIdentifiers
 import VisionKit
+
+public struct ImageHistogramData: Sendable, Equatable {
+    public let red: [Double]
+    public let green: [Double]
+    public let blue: [Double]
+    public let luminance: [Double]
+
+    public static let empty = ImageHistogramData(red: [], green: [], blue: [], luminance: [])
+
+    public nonisolated static func compute(from cgImage: CGImage, bins: Int = 64) -> ImageHistogramData {
+        let sampleW = min(max(cgImage.width, 1), 180)
+        let sampleH = min(max(cgImage.height, 1), 180)
+        var pixels = [UInt8](repeating: 0, count: sampleW * sampleH * 4)
+        let colorSpace = CGColorSpaceCreateDeviceRGB()
+        guard let ctx = CGContext(
+            data: &pixels,
+            width: sampleW,
+            height: sampleH,
+            bitsPerComponent: 8,
+            bytesPerRow: sampleW * 4,
+            space: colorSpace,
+            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+        ) else {
+            return .empty
+        }
+        ctx.interpolationQuality = .low
+        ctx.draw(cgImage, in: CGRect(x: 0, y: 0, width: sampleW, height: sampleH))
+
+        var rBins = [Int](repeating: 0, count: bins)
+        var gBins = [Int](repeating: 0, count: bins)
+        var bBins = [Int](repeating: 0, count: bins)
+        var lBins = [Int](repeating: 0, count: bins)
+
+        let totalPixels = sampleW * sampleH
+        let scale = Double(bins - 1) / 255.0
+        for i in 0..<totalPixels {
+            let base = i * 4
+            let r = Double(pixels[base])
+            let g = Double(pixels[base + 1])
+            let b = Double(pixels[base + 2])
+            let lum = min(max(0.2126 * r + 0.7152 * g + 0.0722 * b, 0.0), 255.0)
+            rBins[Int((r * scale).rounded())] &+= 1
+            gBins[Int((g * scale).rounded())] &+= 1
+            bBins[Int((b * scale).rounded())] &+= 1
+            lBins[Int((lum * scale).rounded())] &+= 1
+        }
+
+        let maxCount = Double(max(
+            rBins.max() ?? 1,
+            gBins.max() ?? 1,
+            bBins.max() ?? 1,
+            lBins.max() ?? 1,
+            1
+        ))
+        return ImageHistogramData(
+            red: rBins.map { Double($0) / maxCount },
+            green: gBins.map { Double($0) / maxCount },
+            blue: bBins.map { Double($0) / maxCount },
+            luminance: lBins.map { Double($0) / maxCount }
+        )
+    }
+}
+
+public struct ImageQuickAdjustments: Sendable, Equatable {
+    public var exposureEV: Double = 0.0
+    public var contrast: Double = 1.0
+    public var saturation: Double = 1.0
+    public var sharpness: Double = 0.0
+
+    public var isIdentity: Bool {
+        abs(exposureEV) < 0.01
+            && abs(contrast - 1.0) < 0.01
+            && abs(saturation - 1.0) < 0.01
+            && sharpness < 0.01
+    }
+
+    public nonisolated static func render(cgImage: CGImage, adjustments: ImageQuickAdjustments) -> CGImage? {
+        if adjustments.isIdentity { return cgImage }
+        var ci = CIImage(cgImage: cgImage)
+        if abs(adjustments.exposureEV) >= 0.01,
+           let exp = CIFilter(name: "CIExposureAdjust") {
+            exp.setValue(ci, forKey: kCIInputImageKey)
+            exp.setValue(adjustments.exposureEV, forKey: kCIInputEVKey)
+            if let out = exp.outputImage { ci = out }
+        }
+        if abs(adjustments.contrast - 1.0) >= 0.01 || abs(adjustments.saturation - 1.0) >= 0.01,
+           let color = CIFilter(name: "CIColorControls") {
+            color.setValue(ci, forKey: kCIInputImageKey)
+            color.setValue(adjustments.contrast, forKey: kCIInputContrastKey)
+            color.setValue(adjustments.saturation, forKey: kCIInputSaturationKey)
+            color.setValue(0.0, forKey: kCIInputBrightnessKey)
+            if let out = color.outputImage { ci = out }
+        }
+        if adjustments.sharpness >= 0.01,
+           let sharp = CIFilter(name: "CISharpenLuminance") {
+            sharp.setValue(ci, forKey: kCIInputImageKey)
+            sharp.setValue(adjustments.sharpness, forKey: kCIInputSharpnessKey)
+            if let out = sharp.outputImage { ci = out }
+        }
+        let context = CIContext(options: [.useSoftwareRenderer: false])
+        return context.createCGImage(ci, from: ci.extent)
+    }
+}
 
 /// Bounded `NSCache` shared across ImageViewer sessions so browsing 500+ RAW/HEIC directories
 /// keeps memory strictly bounded while delivering instant neighbor transitions.
@@ -13,13 +117,15 @@ private final class ImageViewerMemoryCache {
     let fullImages = NSCache<NSURL, NSImage>()
 
     private init() {
-        thumbnails.countLimit = 180
+        thumbnails.countLimit = 220
         fullImages.countLimit = 10
     }
 }
 
 /// Native macOS 26+ HDR & Live Text Image Viewer with:
 /// - Hardware AppKit `NSScrollView` trackpad pinch-to-zoom (`0.2x–10x`) & smooth two-finger pan
+/// - `⌘G` **Contact-Sheet Directory Grid Wall** for rapid browsing of 500+ photo directories
+/// - Non-Destructive **`CoreImage` Quick Color & Sharpness Studio** + **64-Bin RGB/Luminance Histogram**
 /// - Bottom-right **Navigator Minimap** when zoomed past `1.35x`
 /// - Dual-Image **A/B Split Slider Comparison Mode** (Before / After pixel comparison)
 /// - Inline **Crop & Resize** + **1-Click Strip Privacy EXIF** + **Batch Format Converter (`PNG/JPEG/HEIC/WebP`)**
@@ -40,7 +146,7 @@ public final class ImageViewerCoordinator {
         window.styleMask = [.titled, .closable, .resizable, .miniaturizable, .fullSizeContentView]
         window.titlebarAppearsTransparent = true
         window.titleVisibility = .hidden
-        window.setContentSize(NSSize(width: 1060, height: 720))
+        window.setContentSize(NSSize(width: 1100, height: 740))
         window.center()
         openWindows.append(window)
         DockPolicyCoordinator.shared.registerRegularWindow(window)
@@ -58,6 +164,14 @@ public struct ImageViewerWorkspaceView: View {
     @State private var siblingURLs: [URL] = []
     @State private var currentIndex: Int = 0
     @State private var loadedImage: NSImage?
+    @State private var baseCGImage: CGImage?
+    @State private var adjustedPreviewImage: NSImage?
+    @State private var adjustments = ImageQuickAdjustments()
+    @State private var histogram: ImageHistogramData = .empty
+
+    @State private var showDirectoryGrid: Bool = false
+    @State private var showColorAdjustPanel: Bool = false
+
     @State private var compareImageB: NSImage?
     @State private var compareImageBName: String = ""
     @State private var isABCompareActive: Bool = false
@@ -85,14 +199,23 @@ public struct ImageViewerWorkspaceView: View {
         _currentURL = State(initialValue: initialURL)
     }
 
+    private var activeDisplayImage: NSImage? {
+        adjustedPreviewImage ?? loadedImage
+    }
+
     public var body: some View {
         ZStack {
             backgroundSurface
 
-            if let loadedImage {
+            if showDirectoryGrid && !siblingURLs.isEmpty {
+                directoryContactSheetGrid
+                    .padding(.top, 74)
+                    .padding(.horizontal, 18)
+                    .padding(.bottom, 16)
+            } else if let displayImage = activeDisplayImage {
                 if isABCompareActive, let compareB = compareImageB {
                     ABSplitComparisonCanvas(
-                        imageA: loadedImage,
+                        imageA: displayImage,
                         labelA: currentURL?.lastPathComponent ?? "原图 A",
                         imageB: compareB,
                         labelB: compareImageBName,
@@ -102,7 +225,7 @@ public struct ImageViewerWorkspaceView: View {
                     .padding(.horizontal, 24)
                 } else {
                     HardwareZoomHDRImageContainer(
-                        image: loadedImage,
+                        image: displayImage,
                         requestedMagnification: $zoomScale,
                         visibleNormalizedRect: $viewportNormRect
                     )
@@ -117,20 +240,20 @@ public struct ImageViewerWorkspaceView: View {
             }
 
             // Bottom-Right Navigator Minimap when zoomed > 1.35x
-            if let loadedImage, !isABCompareActive, zoomScale > 1.35 {
+            if let displayImage = activeDisplayImage, !showDirectoryGrid, !isABCompareActive, zoomScale > 1.35 {
                 VStack {
                     Spacer()
                     HStack {
                         Spacer()
-                        navigatorMinimap(for: loadedImage)
-                            .padding(.trailing, showInspector ? 274 : 18)
+                        navigatorMinimap(for: displayImage)
+                            .padding(.trailing, (showInspector || showColorAdjustPanel) ? 286 : 18)
                             .padding(.bottom, siblingURLs.count > 1 && showChrome ? 90 : 18)
                     }
                 }
                 .allowsHitTesting(false)
             }
 
-            if showChrome {
+            if showChrome || showDirectoryGrid {
                 VStack {
                     topFloatingGlassBar
                         .padding(.top, 28)
@@ -138,7 +261,7 @@ public struct ImageViewerWorkspaceView: View {
 
                     Spacer()
 
-                    if siblingURLs.count > 1 && !isABCompareActive {
+                    if siblingURLs.count > 1 && !isABCompareActive && !showDirectoryGrid {
                         bottomGlassFilmstrip
                             .padding(.bottom, 14)
                             .padding(.horizontal, 18)
@@ -146,7 +269,16 @@ public struct ImageViewerWorkspaceView: View {
                 }
             }
 
-            if showInspector && currentURL != nil {
+            if showColorAdjustPanel && currentURL != nil && !showDirectoryGrid {
+                HStack {
+                    colorAdjustFloatingPanel
+                        .padding(.leading, 14)
+                        .padding(.vertical, 76)
+                    Spacer()
+                }
+            }
+
+            if showInspector && currentURL != nil && !showDirectoryGrid {
                 HStack {
                     Spacer()
                     metadataInspectorPanel
@@ -157,17 +289,22 @@ public struct ImageViewerWorkspaceView: View {
         }
         .onHover { hovering in
             withAnimation(.easeInOut(duration: 0.2)) {
-                showChrome = hovering || loadedImage == nil
+                showChrome = hovering || loadedImage == nil || showDirectoryGrid
             }
         }
         .focusable()
         .onKeyPress(.leftArrow) {
+            guard !showDirectoryGrid else { return .ignored }
             stepImage(by: -1)
             return .handled
         }
         .onKeyPress(.rightArrow) {
+            guard !showDirectoryGrid else { return .ignored }
             stepImage(by: 1)
             return .handled
+        }
+        .onChange(of: adjustments) { _, newVal in
+            recomputeAdjustedPreview(newVal)
         }
         .dropDestination(for: URL.self) { urls, _ in
             if urls.count >= 2, let first = urls.first {
@@ -184,8 +321,8 @@ public struct ImageViewerWorkspaceView: View {
             return true
         }
         .sheet(isPresented: $showCropResizeSheet) {
-            if let loadedImage {
-                ImageCropResizeSheet(sourceURL: currentURL, sourceImage: loadedImage) { savedURL in
+            if let displayImage = activeDisplayImage {
+                ImageCropResizeSheet(sourceURL: currentURL, sourceImage: displayImage) { savedURL in
                     statusBanner = "已保存 \(savedURL.lastPathComponent)"
                     openSelectedURL(savedURL)
                 }
@@ -339,7 +476,28 @@ public struct ImageViewerWorkspaceView: View {
                 }
                 .help("透明棋盘背景切换")
 
-                if let loadedImage {
+                if !siblingURLs.isEmpty {
+                    Button {
+                        withAnimation(.easeInOut(duration: 0.18)) {
+                            showDirectoryGrid.toggle()
+                        }
+                    } label: {
+                        Image(systemName: showDirectoryGrid ? "photo" : "square.grid.3x3")
+                    }
+                    .keyboardShortcut("g", modifiers: .command)
+                    .tint(showDirectoryGrid ? .cyan : nil)
+                    .help("同目录图片网格缩略图墙 (⌘G)")
+                }
+
+                if let displayImage = activeDisplayImage {
+                    Button {
+                        showColorAdjustPanel.toggle()
+                    } label: {
+                        Image(systemName: "dial.medium")
+                    }
+                    .tint((showColorAdjustPanel || !adjustments.isIdentity) ? .cyan : nil)
+                    .help("CoreImage 无损调色与 RGB 直方图")
+
                     Button {
                         showCropResizeSheet = true
                     } label: {
@@ -356,13 +514,21 @@ public struct ImageViewerWorkspaceView: View {
                     .help("双图 A/B 滑动对比模式")
 
                     Button {
-                        PinnedImageManager.shared.pin(image: loadedImage)
+                        PinnedImageManager.shared.pin(image: displayImage)
                     } label: {
                         Image(systemName: "pin")
                     }
                     .help("置顶贴图")
 
                     Menu("工具/批量") {
+                        Button(showDirectoryGrid ? "退出同目录网格墙 (⌘G)" : "同目录图片网格墙 (⌘G)") {
+                            showDirectoryGrid.toggle()
+                        }
+                        Button("CoreImage 无损调色与直方图...") { showColorAdjustPanel.toggle() }
+                        if !adjustments.isIdentity {
+                            Button("另存调色后图片...") { exportAdjustedCopy() }
+                        }
+                        Divider()
                         Button("裁剪与修改尺寸...") { showCropResizeSheet = true }
                         Button("一键抹除 GPS/相机隐私 EXIF 另存...") { exportStrippedEXIFCopy() }
                         Button("选择对比图进入双图 A/B 对比...") { pickSecondImageForABCompare() }
@@ -401,6 +567,162 @@ public struct ImageViewerWorkspaceView: View {
             .padding(.vertical, 8)
             .prismClearGlassCapsule()
         }
+    }
+
+    private var directoryContactSheetGrid: some View {
+        let _ = thumbnailGeneration
+        let columns = [GridItem(.adaptive(minimum: 156, maximum: 210), spacing: 14)]
+        return ScrollView {
+            LazyVGrid(columns: columns, spacing: 14) {
+                ForEach(Array(siblingURLs.enumerated()), id: \.element) { idx, url in
+                    let cachedThumb = ImageViewerMemoryCache.shared.thumbnails.object(forKey: url as NSURL)
+                    Button {
+                        selectSibling(at: idx)
+                        withAnimation(.easeInOut(duration: 0.16)) {
+                            showDirectoryGrid = false
+                        }
+                    } label: {
+                        VStack(spacing: 6) {
+                            ZStack {
+                                RoundedRectangle(cornerRadius: 12, style: .continuous)
+                                    .fill(Color.secondary.opacity(0.1))
+                                if let thumb = cachedThumb {
+                                    Image(nsImage: thumb)
+                                        .resizable()
+                                        .aspectRatio(contentMode: .fill)
+                                        .frame(height: 118)
+                                        .clipped()
+                                } else {
+                                    Image(systemName: "photo")
+                                        .font(.title2)
+                                        .foregroundStyle(.secondary)
+                                        .frame(height: 118)
+                                }
+                            }
+                            .frame(height: 118)
+                            .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 12, style: .continuous)
+                                    .strokeBorder(idx == currentIndex ? Color.cyan : Color.primary.opacity(0.08), lineWidth: idx == currentIndex ? 2.5 : 1)
+                            )
+
+                            Text(url.lastPathComponent)
+                                .font(.caption2)
+                                .foregroundStyle(idx == currentIndex ? .cyan : .primary)
+                                .lineLimit(1)
+                        }
+                    }
+                    .buttonStyle(.plain)
+                    .task {
+                        await ensureThumbnail(for: url)
+                    }
+                }
+            }
+            .padding(8)
+        }
+    }
+
+    private var colorAdjustFloatingPanel: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack {
+                Label("无损调色与直方图", systemImage: "dial.medium")
+                    .font(.subheadline.bold())
+                Spacer()
+                if !adjustments.isIdentity {
+                    Button("重置") {
+                        adjustments = ImageQuickAdjustments()
+                    }
+                    .buttonStyle(.glass)
+                    .controlSize(.mini)
+                }
+            }
+
+            histogramCanvas
+                .frame(height: 76)
+
+            Divider()
+
+            VStack(alignment: .leading, spacing: 8) {
+                HStack {
+                    Text("曝光 EV")
+                        .font(.caption)
+                    Spacer()
+                    Text(String(format: "%+.2f", adjustments.exposureEV))
+                        .font(.caption.monospacedDigit())
+                        .foregroundStyle(.secondary)
+                }
+                Slider(value: $adjustments.exposureEV, in: -2.0...2.0)
+
+                HStack {
+                    Text("对比度")
+                        .font(.caption)
+                    Spacer()
+                    Text(String(format: "%.2fx", adjustments.contrast))
+                        .font(.caption.monospacedDigit())
+                        .foregroundStyle(.secondary)
+                }
+                Slider(value: $adjustments.contrast, in: 0.5...1.6)
+
+                HStack {
+                    Text("饱和度")
+                        .font(.caption)
+                    Spacer()
+                    Text(String(format: "%.2fx", adjustments.saturation))
+                        .font(.caption.monospacedDigit())
+                        .foregroundStyle(.secondary)
+                }
+                Slider(value: $adjustments.saturation, in: 0.0...2.0)
+
+                HStack {
+                    Text("清晰锐化")
+                        .font(.caption)
+                    Spacer()
+                    Text(String(format: "%.2f", adjustments.sharpness))
+                        .font(.caption.monospacedDigit())
+                        .foregroundStyle(.secondary)
+                }
+                Slider(value: $adjustments.sharpness, in: 0.0...1.5)
+            }
+
+            if !adjustments.isIdentity {
+                Button("另存调色后副本...") {
+                    exportAdjustedCopy()
+                }
+                .buttonStyle(.glassProminent)
+                .controlSize(.small)
+                .frame(maxWidth: .infinity)
+            }
+        }
+        .padding(14)
+        .frame(width: 256)
+        .prismGlassCard(cornerRadius: 18)
+    }
+
+    private var histogramCanvas: some View {
+        Canvas { ctx, size in
+            let channels: [([Double], Color)] = [
+                (histogram.red, .red.opacity(0.55)),
+                (histogram.green, .green.opacity(0.55)),
+                (histogram.blue, .blue.opacity(0.55)),
+                (histogram.luminance, .white.opacity(0.75))
+            ]
+            for (bins, color) in channels where bins.count >= 2 {
+                var fillPath = Path()
+                fillPath.move(to: CGPoint(x: 0, y: size.height))
+                let stepX = size.width / CGFloat(bins.count - 1)
+                for (i, val) in bins.enumerated() {
+                    let x = CGFloat(i) * stepX
+                    let y = size.height - CGFloat(min(max(val, 0), 1)) * (size.height - 4)
+                    fillPath.addLine(to: CGPoint(x: x, y: y))
+                }
+                fillPath.addLine(to: CGPoint(x: size.width, y: size.height))
+                fillPath.closeSubpath()
+                ctx.fill(fillPath, with: .color(color.opacity(0.28)))
+                ctx.stroke(fillPath, with: .color(color), lineWidth: 1.1)
+            }
+        }
+        .padding(6)
+        .background(RoundedRectangle(cornerRadius: 9).fill(Color.black.opacity(0.45)))
     }
 
     private var bottomGlassFilmstrip: some View {
@@ -463,6 +785,11 @@ public struct ImageViewerWorkspaceView: View {
                 .controlSize(.mini)
             }
 
+            if !histogram.luminance.isEmpty {
+                histogramCanvas
+                    .frame(height: 68)
+            }
+
             Divider()
 
             ScrollView {
@@ -484,6 +811,47 @@ public struct ImageViewerWorkspaceView: View {
         .padding(14)
         .frame(width: 254)
         .prismGlassCard(cornerRadius: 18)
+    }
+
+    // MARK: - CoreImage Non-Destructive Adjustments
+
+    private func recomputeAdjustedPreview(_ currentAdj: ImageQuickAdjustments) {
+        guard let sourceCG = baseCGImage else {
+            adjustedPreviewImage = nil
+            return
+        }
+        if currentAdj.isIdentity {
+            adjustedPreviewImage = nil
+            Task.detached(priority: .utility) {
+                let hist = ImageHistogramData.compute(from: sourceCG)
+                await MainActor.run {
+                    self.histogram = hist
+                }
+            }
+            return
+        }
+        Task.detached(priority: .userInitiated) {
+            guard let outCG = ImageQuickAdjustments.render(cgImage: sourceCG, adjustments: currentAdj) else { return }
+            let hist = ImageHistogramData.compute(from: outCG)
+            await MainActor.run {
+                guard self.adjustments == currentAdj else { return }
+                self.adjustedPreviewImage = NSImage(cgImage: outCG, size: NSSize(width: outCG.width, height: outCG.height))
+                self.histogram = hist
+            }
+        }
+    }
+
+    private func exportAdjustedCopy() {
+        guard let currentURL, let sourceCG = baseCGImage,
+              let outCG = ImageQuickAdjustments.render(cgImage: sourceCG, adjustments: adjustments) else { return }
+        let ext = currentURL.pathExtension.lowercased()
+        let fmt: CaptureExportFormat = (ext == "jpg" || ext == "jpeg") ? .jpeg : (ext == "heic" ? .heic : (ext == "webp" ? .webp : .png))
+        let save = NSSavePanel()
+        save.nameFieldStringValue = "\(currentURL.deletingPathExtension().lastPathComponent)-Adjusted.\(fmt.fileExtension)"
+        guard save.runModal() == .OK, let outURL = save.url else { return }
+        if ImageProcessingService.exportImage(cgImage: outCG, to: outURL, format: fmt, quality: 0.92, stripPrivacyEXIF: false) {
+            statusBanner = "已保存调色副本 \(outURL.lastPathComponent)"
+        }
     }
 
     // MARK: - A/B Comparison Helpers
@@ -535,6 +903,8 @@ public struct ImageViewerWorkspaceView: View {
     private func openSelectedURL(_ url: URL) {
         currentURL = url
         isABCompareActive = false
+        adjustments = ImageQuickAdjustments()
+        adjustedPreviewImage = nil
         zoomScale = 1.0
         let folder = url.deletingLastPathComponent()
         if let items = try? FileManager.default.contentsOfDirectory(
@@ -567,6 +937,8 @@ public struct ImageViewerWorkspaceView: View {
         currentURL = url
         rotationDegrees = 0
         mirrored = false
+        adjustments = ImageQuickAdjustments()
+        adjustedPreviewImage = nil
         zoomScale = 1.0
         loadImageAndMetadataAsync(from: url)
     }
@@ -579,23 +951,30 @@ public struct ImageViewerWorkspaceView: View {
         let needsMainActorAnimatedOrVector = (ext == "gif" || ext == "svg" || ext == "icns")
 
         Task { @MainActor in
-            let (decodedCG, extractedMeta) = await Task.detached(priority: .userInitiated) { () -> (CGImage?, [ImageMetadataItem]) in
+            let (decodedCG, extractedMeta, computedHist) = await Task.detached(priority: .userInitiated) { () -> (CGImage?, [ImageMetadataItem], ImageHistogramData) in
                 let meta = Self.extractMetadata(from: url)
                 guard !needsMainActorAnimatedOrVector,
                       let src = CGImageSourceCreateWithURL(url as CFURL, nil) else {
-                    return (nil, meta)
+                    return (nil, meta, .empty)
                 }
                 let opts = [kCGImageSourceShouldCacheImmediately: true] as CFDictionary
                 let cg = CGImageSourceCreateImageAtIndex(src, 0, opts)
-                return (cg, meta)
+                let hist = cg.map { ImageHistogramData.compute(from: $0) } ?? .empty
+                return (cg, meta, hist)
             }.value
 
             guard self.currentURL == url else { return }
+            self.baseCGImage = decodedCG
+            self.histogram = computedHist
             let finalImage: NSImage?
             if let cg = decodedCG {
                 finalImage = NSImage(cgImage: cg, size: NSSize(width: cg.width, height: cg.height))
             } else {
                 finalImage = NSImage(contentsOf: url)
+                if let finalImage, let cg = finalImage.cgImage(forProposedRect: nil, context: nil, hints: nil) {
+                    self.baseCGImage = cg
+                    self.histogram = ImageHistogramData.compute(from: cg)
+                }
             }
             if let finalImage {
                 ImageViewerMemoryCache.shared.fullImages.setObject(finalImage, forKey: url as NSURL)

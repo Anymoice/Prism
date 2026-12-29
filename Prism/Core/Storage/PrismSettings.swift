@@ -122,12 +122,42 @@ public final class PrismSettings {
     public var mouseScrollSideButtonMode: MouseSideButtonMode {
         didSet { defaults.set(mouseScrollSideButtonMode.rawValue, forKey: Keys.mouseSideButtonMode) }
     }
+    public struct MouseHIDDeviceProfile: Codable, Identifiable, Equatable, Sendable {
+        public var id: String { deviceKey }
+        public var deviceKey: String // "vendorID:productID"
+        public var productName: String
+        public var reverseVertical: Bool
+        public var speedMultiplier: Double
+
+        public init(
+            deviceKey: String,
+            productName: String,
+            reverseVertical: Bool = true,
+            speedMultiplier: Double = 1.0
+        ) {
+            self.deviceKey = deviceKey
+            self.productName = productName
+            self.reverseVertical = reverseVertical
+            self.speedMultiplier = speedMultiplier
+        }
+    }
+
     public var mouseScrollAppProfiles: [MouseScrollAppProfile] {
         didSet {
             if let data = try? JSONEncoder().encode(mouseScrollAppProfiles) {
                 defaults.set(data, forKey: Keys.mouseAppProfiles)
             }
         }
+    }
+    public var mouseDeviceProfiles: [MouseHIDDeviceProfile] {
+        didSet {
+            if let data = try? JSONEncoder().encode(mouseDeviceProfiles) {
+                defaults.set(data, forKey: Keys.mouseDeviceProfiles)
+            }
+        }
+    }
+    public var mouseMiddleClickDragScrollEnabled: Bool {
+        didSet { defaults.set(mouseMiddleClickDragScrollEnabled, forKey: Keys.mouseMiddleDragScroll) }
     }
 
     // MARK: - Onboarding & File Takeover
@@ -249,6 +279,24 @@ public final class PrismSettings {
     public var captureCleanDesktopMode: Bool {
         didSet { defaults.set(captureCleanDesktopMode, forKey: Keys.captureCleanDesktopMode) }
     }
+    public var showCaptureQuickAccessOverlay: Bool {
+        didSet { defaults.set(showCaptureQuickAccessOverlay, forKey: Keys.captureQuickAccessOverlay) }
+    }
+    public var keepCaptureHistoryGallery: Bool {
+        didSet { defaults.set(keepCaptureHistoryGallery, forKey: Keys.captureHistoryGallery) }
+    }
+    public var restorePinnedImagesOnLaunch: Bool {
+        didSet { defaults.set(restorePinnedImagesOnLaunch, forKey: Keys.restorePinnedSessions) }
+    }
+    public var recorderAutoStopMinutes: Int {
+        didSet { defaults.set(recorderAutoStopMinutes, forKey: Keys.recorderAutoStopMins) }
+    }
+    public var clipboardInlineSnippetExpansionEnabled: Bool {
+        didSet { defaults.set(clipboardInlineSnippetExpansionEnabled, forKey: Keys.clipboardInlineSnippets); onModuleToggle?() }
+    }
+    public var wellnessTrackWindowDomainDetail: Bool {
+        didSet { defaults.set(wellnessTrackWindowDomainDetail, forKey: Keys.wellnessTrackDomains) }
+    }
 
     // MARK: - Wellness & Break Reminder Preferences
 
@@ -323,12 +371,15 @@ public final class PrismSettings {
         static let mouseOptionFlywheel = "prism.mouseScroll.optionFlywheel"
         static let mouseSideButtonMode = "prism.mouseScroll.sideButtonMode"
         static let mouseAppProfiles = "prism.mouseScroll.appProfiles"
+        static let mouseDeviceProfiles = "prism.mouseScroll.deviceProfiles"
+        static let mouseMiddleDragScroll = "prism.mouseScroll.middleDragScroll"
         static let completedOnboarding = "prism.onboarding.completed"
         static let archiveAction = "prism.archive.doubleClickAction"
         static let stripMacMetadata = "prism.archive.stripMacMetadata"
         static let clipboardRetentionDays = "prism.clipboard.retentionDays"
         static let clipboardMaxItems = "prism.clipboard.maxItems"
         static let clipboardLocalEncryption = "prism.clipboard.localEncryption"
+        static let clipboardInlineSnippets = "prism.clipboard.inlineSnippets"
         static let ignoredBundleIDs = "prism.clipboard.ignoredBundleIDs"
         static let recorderCodec = "prism.recorder.codec"
         static let recorderFPS = "prism.recorder.fps"
@@ -341,6 +392,7 @@ public final class PrismSettings {
         static let autoZoomOnClick = "prism.recorder.autoZoomOnClick"
         static let autoZoomScale = "prism.recorder.autoZoomScale"
         static let liveLaserMode = "prism.recorder.liveLaserMode"
+        static let recorderAutoStopMins = "prism.recorder.autoStopMins"
         static let pdfSmartDarkMode = "prism.pdf.smartDarkMode"
         static let doubleTapModifier = "prism.capture.doubleTapModifier"
         static let onePixelBorder = "prism.capture.onePixelBorder"
@@ -351,6 +403,9 @@ public final class PrismSettings {
         static let screenshotFilePrefix = "prism.capture.filePrefix"
         static let translationTargetLang = "prism.capture.translationTargetLang"
         static let captureCleanDesktopMode = "prism.capture.cleanDesktopMode"
+        static let captureQuickAccessOverlay = "prism.capture.quickAccessOverlay"
+        static let captureHistoryGallery = "prism.capture.historyGallery"
+        static let restorePinnedSessions = "prism.capture.restorePinnedSessions"
         static let microBreakInterval = "prism.wellness.microInterval"
         static let microBreakDuration = "prism.wellness.microDuration"
         static let macroBreakInterval = "prism.wellness.macroInterval"
@@ -360,6 +415,7 @@ public final class PrismSettings {
         static let appDailyLimits = "prism.wellness.appDailyLimits"
         static let idleThreshold = "prism.wellness.idleThreshold"
         static let pomodoroDuration = "prism.wellness.pomodoroDuration"
+        static let wellnessTrackDomains = "prism.wellness.trackDomains"
         static let saveDirectory = "prism.general.saveDirectory"
     }
 
@@ -384,12 +440,14 @@ public final class PrismSettings {
             Keys.mouseShiftHorizontal: true,
             Keys.mouseOptionFlywheel: true,
             Keys.mouseSideButtonMode: MouseSideButtonMode.passthrough.rawValue,
+            Keys.mouseMiddleDragScroll: true,
             Keys.completedOnboarding: false,
             Keys.archiveAction: ArchiveDoubleClickAction.previewBrowser.rawValue,
             Keys.stripMacMetadata: true,
             Keys.clipboardRetentionDays: 30,
             Keys.clipboardMaxItems: 500,
             Keys.clipboardLocalEncryption: true,
+            Keys.clipboardInlineSnippets: false,
             Keys.ignoredBundleIDs: [
                 "com.apple.Passwords",
                 "com.apple.keychainaccess",
@@ -407,6 +465,7 @@ public final class PrismSettings {
             Keys.autoZoomOnClick: true,
             Keys.autoZoomScale: 1.65,
             Keys.liveLaserMode: false,
+            Keys.recorderAutoStopMins: 0,
             Keys.pdfSmartDarkMode: false,
             Keys.doubleTapModifier: DoubleTapModifier.option.rawValue,
             Keys.onePixelBorder: false,
@@ -417,6 +476,9 @@ public final class PrismSettings {
             Keys.screenshotFilePrefix: "Prism",
             Keys.translationTargetLang: TranslationTargetLanguage.zhCN.rawValue,
             Keys.captureCleanDesktopMode: false,
+            Keys.captureQuickAccessOverlay: true,
+            Keys.captureHistoryGallery: true,
+            Keys.restorePinnedSessions: true,
             Keys.microBreakInterval: 20,
             Keys.microBreakDuration: 20,
             Keys.macroBreakInterval: 45,
@@ -424,7 +486,8 @@ public final class PrismSettings {
             Keys.strictBreakMode: false,
             Keys.autoDeferMeetings: true,
             Keys.idleThreshold: 180,
-            Keys.pomodoroDuration: 25
+            Keys.pomodoroDuration: 25,
+            Keys.wellnessTrackDomains: false
         ])
 
         self.launchAtLogin = (SMAppService.mainApp.status == .enabled) || defaults.bool(forKey: Keys.launchAtLogin)
@@ -454,6 +517,13 @@ public final class PrismSettings {
         } else {
             self.mouseScrollAppProfiles = []
         }
+        if let devData = defaults.data(forKey: Keys.mouseDeviceProfiles),
+           let decodedDevs = try? JSONDecoder().decode([MouseHIDDeviceProfile].self, from: devData) {
+            self.mouseDeviceProfiles = decodedDevs
+        } else {
+            self.mouseDeviceProfiles = []
+        }
+        self.mouseMiddleClickDragScrollEnabled = defaults.bool(forKey: Keys.mouseMiddleDragScroll)
         self.hasCompletedOnboarding = defaults.bool(forKey: Keys.completedOnboarding)
         self.archiveDoubleClickAction = ArchiveDoubleClickAction(
             rawValue: defaults.string(forKey: Keys.archiveAction) ?? ""
@@ -462,6 +532,7 @@ public final class PrismSettings {
         self.clipboardRetentionDays = defaults.integer(forKey: Keys.clipboardRetentionDays)
         self.clipboardMaxItems = defaults.integer(forKey: Keys.clipboardMaxItems)
         self.clipboardLocalEncryptionEnabled = defaults.bool(forKey: Keys.clipboardLocalEncryption)
+        self.clipboardInlineSnippetExpansionEnabled = defaults.bool(forKey: Keys.clipboardInlineSnippets)
         self.ignoredClipboardBundleIDs = defaults.stringArray(forKey: Keys.ignoredBundleIDs) ?? []
         self.recorderCodec = RecorderVideoCodec(
             rawValue: defaults.string(forKey: Keys.recorderCodec) ?? ""
@@ -476,6 +547,7 @@ public final class PrismSettings {
         self.enableAutoZoomOnRecordingClick = defaults.bool(forKey: Keys.autoZoomOnClick)
         self.autoZoomScale = defaults.double(forKey: Keys.autoZoomScale)
         self.liveDrawingLaserMode = defaults.bool(forKey: Keys.liveLaserMode)
+        self.recorderAutoStopMinutes = defaults.integer(forKey: Keys.recorderAutoStopMins)
         self.pdfSmartDarkMode = defaults.bool(forKey: Keys.pdfSmartDarkMode)
         self.doubleTapModifier = DoubleTapModifier(
             rawValue: defaults.string(forKey: Keys.doubleTapModifier) ?? ""
@@ -492,6 +564,9 @@ public final class PrismSettings {
             rawValue: defaults.string(forKey: Keys.translationTargetLang) ?? ""
         ) ?? .zhCN
         self.captureCleanDesktopMode = defaults.bool(forKey: Keys.captureCleanDesktopMode)
+        self.showCaptureQuickAccessOverlay = defaults.bool(forKey: Keys.captureQuickAccessOverlay)
+        self.keepCaptureHistoryGallery = defaults.bool(forKey: Keys.captureHistoryGallery)
+        self.restorePinnedImagesOnLaunch = defaults.bool(forKey: Keys.restorePinnedSessions)
         self.microBreakIntervalMinutes = defaults.integer(forKey: Keys.microBreakInterval)
         self.microBreakDurationSeconds = defaults.integer(forKey: Keys.microBreakDuration)
         self.macroBreakIntervalMinutes = defaults.integer(forKey: Keys.macroBreakInterval)
@@ -506,6 +581,7 @@ public final class PrismSettings {
         }
         self.idleThresholdSeconds = defaults.integer(forKey: Keys.idleThreshold)
         self.pomodoroDurationMinutes = max(defaults.integer(forKey: Keys.pomodoroDuration), 5)
+        self.wellnessTrackWindowDomainDetail = defaults.bool(forKey: Keys.wellnessTrackDomains)
 
         if let savedPath = defaults.string(forKey: Keys.saveDirectory) {
             self.saveDirectoryURL = URL(fileURLWithPath: savedPath)

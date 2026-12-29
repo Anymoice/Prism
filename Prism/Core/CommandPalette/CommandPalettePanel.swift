@@ -232,6 +232,34 @@ public final class CommandPaletteCoordinator {
                 self.onOpenWorkspaceSection?(.wellness)
             },
             PrismCommandItem(
+                title: "打开最近截图暂存画廊（本地 50 张防误丢 / 二次标注 / 表格提取）",
+                subtitle: "截图与贴图",
+                icon: "photo.stack",
+                shortcut: nil,
+                keywords: "gallery history screenshot recent table markdown"
+            ) {
+                CaptureHistoryManager.shared.openGalleryWindow()
+            },
+            PrismCommandItem(
+                title: "解锁全部幽灵穿透置顶贴图（恢复鼠标点击交互）",
+                subtitle: "截图与贴图",
+                icon: "hand.point.up.left.fill",
+                shortcut: nil,
+                keywords: "ghost pin unlock click through"
+            ) {
+                PinnedImageManager.shared.unlockAllClickThroughPanels()
+            },
+            PrismCommandItem(
+                title: "一键检查更新并自动下载覆盖安装重启",
+                subtitle: "系统设置",
+                icon: "arrow.down.app.fill",
+                shortcut: nil,
+                keywords: "update upgrade auto install overwrite dmg relaunch"
+            ) {
+                self.onOpenWorkspaceSection?(.settings)
+                Task { await GitHubUpdateChecker.shared.checkForUpdates(userInitiated: true, installImmediatelyIfFound: true) }
+            },
+            PrismCommandItem(
                 title: "检查 Prism 软件包更新",
                 subtitle: "系统设置",
                 icon: "arrow.triangle.2.circlepath",
@@ -240,6 +268,24 @@ public final class CommandPaletteCoordinator {
             ) {
                 self.onOpenWorkspaceSection?(.settings)
                 Task { await GitHubUpdateChecker.shared.checkForUpdates(userInitiated: true) }
+            },
+            PrismCommandItem(
+                title: "导出 Prism 加密配置备份 (.prismbackup)",
+                subtitle: "系统设置",
+                icon: "externaldrive.badge.timemachine",
+                shortcut: nil,
+                keywords: "backup export encrypted settings snippets migration"
+            ) {
+                _ = PrismBackupService.runInteractiveExport()
+            },
+            PrismCommandItem(
+                title: "从 .prismbackup 恢复加密配置备份",
+                subtitle: "系统设置",
+                icon: "arrow.clockwise.icloud",
+                shortcut: nil,
+                keywords: "backup restore import settings snippets"
+            ) {
+                _ = PrismBackupService.runInteractiveImport()
             },
             PrismCommandItem(
                 title: "打开默认文件关联与权限引导",

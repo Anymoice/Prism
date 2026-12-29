@@ -58,13 +58,30 @@ public struct MenuBarHubView: View {
                 .font(.caption2.monospacedDigit())
                 .foregroundStyle(.secondary)
             Spacer()
-            if updater.hasAvailableUpdate {
-                Button("有新版本") {
-                    onDismissHub?()
-                    onOpenWorkspace?(.settings)
+            switch updater.state {
+            case .downloading(let progress, let rel):
+                Text("下载 \(rel.tagName) \(Int(progress * 100))%")
+                    .font(.caption2.monospacedDigit())
+                    .foregroundStyle(.cyan)
+            case .verifying(let rel), .installing(let rel):
+                Text("正在覆盖安装 \(rel.tagName)...")
+                    .font(.caption2)
+                    .foregroundStyle(.cyan)
+            case .updateAvailable(let release):
+                Button("升级 \(release.tagName)") {
+                    Task { await updater.installUpdateAndRelaunch(for: release) }
                 }
                 .buttonStyle(.glassProminent)
                 .controlSize(.mini)
+                .help("一键后台下载、SHA-256 校验、覆盖安装并自动重启")
+            case .downloaded(let localDMG, let release):
+                Button("重启更新 \(release.tagName)") {
+                    Task { await updater.installUpdateAndRelaunch(localDMG: localDMG, for: release) }
+                }
+                .buttonStyle(.glassProminent)
+                .controlSize(.mini)
+            default:
+                EmptyView()
             }
             Button {
                 onDismissHub?()
@@ -416,10 +433,17 @@ public struct MenuBarHubView: View {
     }
 
     private var footerActions: some View {
-        HStack {
-            Button("打开 Prism 主工作台") {
+        HStack(spacing: 6) {
+            Button("主工作台") {
                 onDismissHub?()
                 onOpenWorkspace?(.wellness)
+            }
+            .buttonStyle(.glass)
+            .controlSize(.small)
+
+            Button("截图画廊") {
+                onDismissHub?()
+                CaptureHistoryManager.shared.openGalleryWindow()
             }
             .buttonStyle(.glass)
             .controlSize(.small)

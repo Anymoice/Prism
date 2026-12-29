@@ -19,6 +19,8 @@ public struct MouseScrollSettingsView: View {
 
                 directionSmoothAndModifiersCard
 
+                hidDeviceProfilesCard
+
                 perAppProfilesCard
             }
             .padding(24)
@@ -31,9 +33,14 @@ public struct MouseScrollSettingsView: View {
         .onChange(of: settings.mouseScrollInertiaDuration) { _, _ in engine.pushConfigSnapshot() }
         .onChange(of: settings.mouseScrollShiftHorizontalEnabled) { _, _ in engine.pushConfigSnapshot() }
         .onChange(of: settings.mouseScrollOptionFlywheelEnabled) { _, _ in engine.pushConfigSnapshot() }
+        .onChange(of: settings.mouseMiddleClickDragScrollEnabled) { _, _ in engine.pushConfigSnapshot() }
         .onChange(of: settings.mouseScrollSideButtonMode) { _, _ in engine.pushConfigSnapshot() }
         .onChange(of: settings.mouseScrollExcludedBundleIDs) { _, _ in engine.pushConfigSnapshot() }
         .onChange(of: settings.mouseScrollAppProfiles) { _, _ in engine.pushConfigSnapshot() }
+        .onChange(of: settings.mouseDeviceProfiles) { _, _ in engine.pushConfigSnapshot() }
+        .onAppear {
+            engine.refreshConnectedHIDMice()
+        }
     }
 
     private var headerCard: some View {
@@ -44,7 +51,7 @@ public struct MouseScrollSettingsView: View {
                     .foregroundStyle(.blue)
 
                 VStack(alignment: .leading, spacing: 2) {
-                    Text("鼠标滚轮与侧键增强（独立原生 CGEventTap 引擎）")
+                    Text("鼠标滚轮与侧键增强（ProMotion VSync 平滑 + IOHID 物理设备识别）")
                         .font(.headline)
                     Text(engine.lastStatusMessage)
                         .font(.caption)
@@ -82,7 +89,7 @@ public struct MouseScrollSettingsView: View {
                     .buttonStyle(.glass)
                     .controlSize(.small)
 
-                    Text("仅作用于外接鼠标离散滚轮，100% 放行触控板与妙控鼠标原生多指手势 · 事件超时自动恢复监听。")
+                    Text("仅作用于外接鼠标离散滚轮，100% 放行触控板与妙控鼠标原生多指手势 · CADisplayLink 自适应 60Hz–144Hz 屏幕刷新率。")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }
@@ -94,7 +101,7 @@ public struct MouseScrollSettingsView: View {
 
     private var directionSmoothAndModifiersCard: some View {
         VStack(alignment: .leading, spacing: 14) {
-            Text("方向反转、120Hz 平滑曲线、修饰键增强与侧键映射")
+            Text("方向反转、VSync 平滑曲线、中键拖拽滚动与侧键映射")
                 .font(.headline)
 
             HStack(spacing: 24) {
@@ -108,6 +115,9 @@ public struct MouseScrollSettingsView: View {
                 Toggle("按住 Option (⌥) + 滚轮 → 3x 飞轮高速滚动", isOn: $settings.mouseScrollOptionFlywheelEnabled)
             }
             .font(.subheadline)
+
+            Toggle("按住鼠标中键 (滚轮按下拖拽) → 全向平滑画布滚动（不影响单击中键打开新标签页）", isOn: $settings.mouseMiddleClickDragScrollEnabled)
+                .font(.subheadline)
 
             HStack(spacing: 12) {
                 Text("外接鼠标侧键 (Button 4 / 5) 功能映射：")
@@ -123,7 +133,7 @@ public struct MouseScrollSettingsView: View {
 
             Divider().opacity(0.3)
 
-            Toggle("开启 120Hz 指数衰减平滑滚动插值（彻底消除机械滚轮步进跳动）", isOn: $settings.mouseScrollSmoothEnabled)
+            Toggle("开启 CADisplayLink ProMotion VSync 指数衰减平滑滚动插值", isOn: $settings.mouseScrollSmoothEnabled)
                 .font(.subheadline.weight(.medium))
 
             if settings.mouseScrollSmoothEnabled {
@@ -145,6 +155,92 @@ public struct MouseScrollSettingsView: View {
                     }
                 }
                 .font(.caption.monospacedDigit())
+            }
+        }
+        .padding(18)
+        .prismGlassCard(cornerRadius: 18)
+    }
+
+    private var hidDeviceProfilesCard: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            HStack {
+                Text("外接物理鼠标独立参数 (IOHIDManager 硬件识别)")
+                    .font(.headline)
+                Spacer()
+                Button("重新扫描鼠标") {
+                    engine.refreshConnectedHIDMice()
+                }
+                .buttonStyle(.glass)
+                .controlSize(.small)
+            }
+
+            if engine.connectedHIDMice.isEmpty {
+                Text("当前未检测到外接 USB / 蓝牙鼠标（内置触控板已自动排除）。接入罗技、雷蛇等鼠标后点击「重新扫描鼠标」即可按设备设置专属反转与倍速。")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            } else {
+                HStack(spacing: 8) {
+                    ForEach(engine.connectedHIDMice) { dev in
+                        let alreadyAdded = settings.mouseDeviceProfiles.contains(where: { $0.deviceKey == dev.deviceKey })
+                        Button {
+                            guard !alreadyAdded else { return }
+                            settings.mouseDeviceProfiles.append(
+                                PrismSettings.MouseHIDDeviceProfile(
+                                    deviceKey: dev.deviceKey,
+                                    productName: dev.productName,
+                                    reverseVertical: settings.mouseScrollReverseVertical,
+                                    speedMultiplier: 1.0
+                                )
+                            )
+                        } label: {
+                            Label(
+                                "\(dev.productName) [\(dev.transport)] \(alreadyAdded ? "✓" : "+")",
+                                systemImage: "computermouse"
+                            )
+                            .font(.caption)
+                        }
+                        .buttonStyle(.glass)
+                        .controlSize(.small)
+                        .disabled(alreadyAdded)
+                    }
+                }
+            }
+
+            ForEach($settings.mouseDeviceProfiles) { $devProfile in
+                HStack(spacing: 12) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(devProfile.productName)
+                            .font(.subheadline.weight(.semibold))
+                        Text("HID \(devProfile.deviceKey)")
+                            .font(.system(size: 11, design: .monospaced))
+                            .foregroundStyle(.secondary)
+                    }
+                    .frame(width: 190, alignment: .leading)
+
+                    Toggle("反转滚轮", isOn: $devProfile.reverseVertical)
+                        .font(.caption)
+
+                    HStack(spacing: 6) {
+                        Text(String(format: "%.1fx", devProfile.speedMultiplier))
+                            .font(.caption.monospacedDigit())
+                            .frame(width: 36)
+                        Slider(value: $devProfile.speedMultiplier, in: 0.4...3.0, step: 0.1)
+                            .frame(width: 110)
+                    }
+
+                    Spacer()
+
+                    Button {
+                        let key = devProfile.deviceKey
+                        settings.mouseDeviceProfiles.removeAll { $0.deviceKey == key }
+                    } label: {
+                        Image(systemName: "trash").foregroundStyle(.red)
+                    }
+                    .buttonStyle(.plain)
+                }
+                .padding(.horizontal, 12)
+                .padding(.vertical, 8)
+                .background(RoundedRectangle(cornerRadius: 10).fill(.primary.opacity(0.05)))
             }
         }
         .padding(18)

@@ -233,9 +233,18 @@ public struct WellnessDashboardView: View {
                             VStack(alignment: .leading, spacing: 1) {
                                 Text(app.appName)
                                     .font(.subheadline.weight(.medium))
-                                Text(app.category)
-                                    .font(.caption2)
-                                    .foregroundStyle(.secondary)
+                                if settings.wellnessTrackWindowDomainDetail,
+                                   let sub = wellness.todayAppWindowSubtitles[app.bundleID],
+                                   !sub.isEmpty {
+                                    Text("\(app.category) · \(sub)")
+                                        .font(.caption2)
+                                        .foregroundStyle(.secondary)
+                                        .lineLimit(1)
+                                } else {
+                                    Text(app.category)
+                                        .font(.caption2)
+                                        .foregroundStyle(.secondary)
+                                }
                             }
 
                             Spacer()
@@ -315,7 +324,10 @@ public struct WellnessDashboardView: View {
             Toggle("会议、录屏与全屏演示时自动顺延休息", isOn: $settings.autoDeferBreaksDuringMeetings)
                 .font(.subheadline)
 
-            Toggle("严格自律模式（休息遮罩隐藏跳过按钮）", isOn: $settings.strictBreakMode)
+            Toggle("严格自律模式（前 10 秒锁定遮罩并隐藏跳过按钮）", isOn: $settings.strictBreakMode)
+                .font(.subheadline)
+
+            Toggle("细分记录前台窗口/项目/网页子标题（仅本机内存）", isOn: $settings.wellnessTrackWindowDomainDetail)
                 .font(.subheadline)
 
             GlassEffectContainer(spacing: 10) {

@@ -326,12 +326,16 @@ public final class ScreenshotCoordinator {
         NSPasteboard.general.writeObjects([nsImage])
 
         guard let tempURL = writeTempPNG(cgImage: cgImage) else { return }
+        CaptureHistoryManager.shared.recordCapture(cgImage: cgImage)
+        CaptureQuickAccessController.shared.present(cgImage: cgImage, fileURL: tempURL, scale: scale, titleNote: toast)
         let entry = ShelfCaptureItem(cgImage: cgImage, tempFileURL: tempURL, capturedAt: Date(), toastNote: toast)
         shelfItems.insert(entry, at: 0)
         if shelfItems.count > 8 {
             shelfItems = Array(shelfItems.prefix(8))
         }
-        presentDragDropShelf()
+        if shelfItems.count > 1 || !PrismSettings.shared.showCaptureQuickAccessOverlay {
+            presentDragDropShelf()
+        }
     }
 
     public func removeShelfItem(_ id: UUID) {

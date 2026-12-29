@@ -27,6 +27,8 @@ public struct ClipboardQuickPanelView: View {
     @State private var multiSelectedIDs: [String] = []
     @State private var transformedPreviewText: String? = nil
     @State private var transformedLabel: String? = nil
+    @State private var qrCodePreviewImage: NSImage? = nil
+    @State private var selectedPinboardTag: String? = nil
     @FocusState private var isSearchFocused: Bool
 
     public enum FilterTab: String, CaseIterable, Identifiable {
@@ -68,11 +70,16 @@ public struct ClipboardQuickPanelView: View {
             if let srcFilter = selectedSourceApp, item.sourceAppName != srcFilter {
                 return false
             }
+            if let tagFilter = selectedPinboardTag, item.pinboardTag != tagFilter {
+                return false
+            }
 
             let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !trimmed.isEmpty else { return true }
             if item.previewTitle.localizedCaseInsensitiveContains(trimmed) { return true }
-            if let body = item.textContent, body.localizedCaseInsensitiveContains(trimmed) { return true }
+            if let tag = item.pinboardTag, tag.localizedCaseInsensitiveContains(trimmed) { return true }
+            if let body = item.textContent ?? (item.hasDeferredPayload ? service.loadFullText(for: item) : nil),
+               body.localizedCaseInsensitiveContains(trimmed) { return true }
             if let ocr = item.ocrText, ocr.localizedCaseInsensitiveContains(trimmed) { return true }
             if let app = item.sourceAppName, app.localizedCaseInsensitiveContains(trimmed) { return true }
             return false
@@ -147,6 +154,11 @@ public struct ClipboardQuickPanelView: View {
             }
             isSearchFocused = true
         }
+        .onChange(of: selectedID) { _, _ in
+            transformedPreviewText = nil
+            transformedLabel = nil
+            qrCodePreviewImage = nil
+        }
         .onChange(of: filteredItems.map(\.id)) { _, ids in
             if let cur = selectedID, !ids.contains(cur) {
                 selectedID = ids.first
@@ -178,6 +190,12 @@ public struct ClipboardQuickPanelView: View {
                 return .handled
             }
             guard let entry = selectedEntry else { return .ignored }
+            if NSEvent.modifierFlags.contains(.shift) {
+                let txt = service.loadFullText(for: entry) ?? entry.ocrText ?? entry.previewTitle
+                onClose?()
+                service.autoTypeToActiveApp(text: txt)
+                return .handled
+            }
             let isOption = NSEvent.modifierFlags.contains(.option)
             triggerPaste(entry: entry, plainOnly: isOption)
             return .handled
@@ -841,6 +859,24 @@ public struct ClipboardQuickPanelView: View {
                 .font(.system(size: 12))
                 .foregroundStyle(.secondary)
 
+            Menu {
+                ForEach(["代码片段", "常用链接", "设计灵感", "工作文档"], id: \.self) { tag in
+                    Button(entry.pinboardTag == tag ? "✓ \(tag)" : tag) {
+                        service.setPinboardTag(tag, for: entry)
+                    }
+                }
+                if entry.pinboardTag != nil {
+                    Divider()
+                    Button("清除收藏分组") {
+                        service.setPinboardTag(nil, for: entry)
+                    }
+                }
+            } label: {
+                Label(entry.pinboardTag ?? "分组", systemImage: "tag")
+                    .font(.system(size: 11.5, weight: .medium))
+            }
+            .controlSize(.mini)
+
             Button {
                 service.enqueueToPasteStack(entry)
             } label: {
@@ -865,13 +901,14 @@ public struct ClipboardQuickPanelView: View {
 
     @ViewBuilder
     private func detailContextBar(for entry: ClipboardEntry) -> some View {
+        let fullText = service.loadFullText(for: entry)
         switch entry.kind {
         case .text:
-            if let text = entry.textContent, !text.isEmpty {
+            if let text = fullText, !text.isEmpty {
                 smartTextTransformStrip(for: text)
             }
         case .link:
-            if let text = entry.textContent?.trimmingCharacters(in: .whitespacesAndNewlines),
+            if let text = fullText?.trimmingCharacters(in: .whitespacesAndNewlines),
                let url = URL(string: text) {
                 VStack(alignment: .leading, spacing: 8) {
                     HStack(spacing: 10) {
@@ -915,6 +952,14 @@ public struct ClipboardQuickPanelView: View {
                         Label("看图器打开", systemImage: "photo")
                     }
                     Button {
+                        if let cg = img.cgImage(forProposedRect: nil, context: nil, hints: nil) {
+                            CaptureTableExtractorCoordinator.shared.extractAndPresent(cgImage: cg)
+                            onClose?()
+                        }
+                    } label: {
+                        Label("识别表格", systemImage: "tablecells")
+                    }
+                    Button {
                         if let ocr = entry.ocrText, !ocr.isEmpty {
                             NSPasteboard.general.clearContents()
                             NSPasteboard.general.setString(ocr, forType: .string)
@@ -937,7 +982,7 @@ public struct ClipboardQuickPanelView: View {
                 .controlSize(.small)
             }
         case .file:
-            if let firstPath = entry.textContent?.split(separator: "\n").first {
+            if let firstPath = fullText?.split(separator: "\n").first {
                 let fileURL = URL(fileURLWithPath: String(firstPath))
                 HStack(spacing: 10) {
                     Image(systemName: "doc.fill")
@@ -968,6 +1013,29 @@ public struct ClipboardQuickPanelView: View {
         VStack(alignment: .leading, spacing: 6) {
             ScrollView(.horizontal, showsIndicators: false) {
                 HStack(spacing: 6) {
+                    Button {
+                        if qrCodePreviewImage != nil {
+                            qrCodePreviewImage = nil
+                        } else {
+                            qrCodePreviewImage = ClipboardQRGenerator.generateQRImage(from: String(sourceText.prefix(2000)), dimension: 180)
+                        }
+                    } label: {
+                        Label("二维码", systemImage: "qrcode")
+                    }
+                    .buttonStyle(.glass)
+                    .controlSize(.mini)
+
+                    Button {
+                        Task { @MainActor in
+                            transformedLabel = "离线 AI 智能清洗"
+                            transformedPreviewText = await PrismOnDeviceAIService.cleanClipboardTextOffline(sourceText)
+                        }
+                    } label: {
+                        Label("AI 清洗", systemImage: "sparkles")
+                    }
+                    .buttonStyle(.glass)
+                    .controlSize(.mini)
+
                     ForEach(ClipboardTextTransformer.Transform.allCases) { tf in
                         Button(tf.rawValue) {
                             if let result = ClipboardTextTransformer.apply(tf, to: sourceText) {
@@ -979,6 +1047,46 @@ public struct ClipboardQuickPanelView: View {
                         .controlSize(.mini)
                     }
                 }
+            }
+
+            if let qrImg = qrCodePreviewImage {
+                HStack(spacing: 12) {
+                    Image(nsImage: qrImg)
+                        .resizable()
+                        .interpolation(.none)
+                        .frame(width: 96, height: 96)
+                        .background(Color.white)
+                        .clipShape(RoundedRectangle(cornerRadius: 8))
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text("本机离线生成高清二维码（手机可直接扫码）")
+                            .font(.caption.weight(.semibold))
+                        HStack(spacing: 6) {
+                            Button("置顶贴图到桌面") {
+                                PinnedImageManager.shared.pin(image: qrImg)
+                                onClose?()
+                            }
+                            .buttonStyle(.glassProminent)
+                            .controlSize(.mini)
+
+                            Button("复制二维码图片") {
+                                NSPasteboard.general.clearContents()
+                                NSPasteboard.general.writeObjects([qrImg])
+                            }
+                            .buttonStyle(.glass)
+                            .controlSize(.mini)
+
+                            Button("收起") {
+                                qrCodePreviewImage = nil
+                            }
+                            .buttonStyle(.plain)
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                        }
+                    }
+                    Spacer()
+                }
+                .padding(8)
+                .background(RoundedRectangle(cornerRadius: 10).fill(.primary.opacity(0.07)))
             }
 
             if let preview = transformedPreviewText, let label = transformedLabel {
@@ -1017,6 +1125,7 @@ public struct ClipboardQuickPanelView: View {
 
     @ViewBuilder
     private func detailBody(for entry: ClipboardEntry) -> some View {
+        let fullText = service.loadFullText(for: entry)
         switch entry.kind {
         case .image:
             VStack(alignment: .leading, spacing: 8) {
@@ -1045,22 +1154,47 @@ public struct ClipboardQuickPanelView: View {
                 }
             }
         case .color:
-            let hex = entry.textContent?.trimmingCharacters(in: .whitespacesAndNewlines) ?? "#888888"
-            VStack(alignment: .leading, spacing: 12) {
+            let hex = fullText?.trimmingCharacters(in: .whitespacesAndNewlines) ?? "#888888"
+            VStack(alignment: .leading, spacing: 10) {
                 RoundedRectangle(cornerRadius: 14, style: .continuous)
                     .fill(colorFromHex(hex))
-                    .frame(height: 120)
+                    .frame(height: 92)
                     .overlay(
                         RoundedRectangle(cornerRadius: 14, style: .continuous)
                             .strokeBorder(.white.opacity(0.28), lineWidth: 1)
                     )
                 Text(hex.uppercased())
-                    .font(.system(size: 20, weight: .bold, design: .monospaced))
+                    .font(.system(size: 18, weight: .bold, design: .monospaced))
                     .textSelection(.enabled)
+
+                VStack(alignment: .leading, spacing: 6) {
+                    ForEach(ClipboardColorConverter.formats(forHex: hex), id: \.label) { fmt in
+                        HStack {
+                            Text(fmt.label)
+                                .font(.caption2.weight(.bold))
+                                .foregroundStyle(.secondary)
+                                .frame(width: 58, alignment: .leading)
+                            Text(fmt.value)
+                                .font(.system(size: 11.5, design: .monospaced))
+                                .lineLimit(1)
+                                .textSelection(.enabled)
+                            Spacer()
+                            Button("复制粘贴") {
+                                onClose?()
+                                service.pastePlainString(fmt.value)
+                            }
+                            .buttonStyle(.glass)
+                            .controlSize(.mini)
+                        }
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 4)
+                        .background(RoundedRectangle(cornerRadius: 7).fill(Color(nsColor: .controlBackgroundColor)))
+                    }
+                }
             }
         default:
             ScrollView {
-                Text(entry.textContent ?? entry.previewTitle)
+                Text(fullText ?? entry.previewTitle)
                     .font(entry.kind == .link ? .system(size: 14, design: .monospaced) : .system(size: 13.5))
                     .textSelection(.enabled)
                     .frame(maxWidth: .infinity, alignment: .leading)
@@ -1090,6 +1224,14 @@ public struct ClipboardQuickPanelView: View {
                 triggerPaste(entry: entry, plainOnly: true)
             }
             .buttonStyle(.glass)
+
+            Button("模拟键入") {
+                let txt = service.loadFullText(for: entry) ?? entry.ocrText ?? entry.previewTitle
+                onClose?()
+                service.autoTypeToActiveApp(text: txt)
+            }
+            .buttonStyle(.glass)
+            .help("模拟键盘逐字输入 (⇧↩)，突破禁粘贴密码框与远程桌面限制")
 
             Button("仅复制") {
                 if let onCopyOnly {
@@ -1122,10 +1264,11 @@ public struct ClipboardQuickPanelView: View {
     // MARK: - Bottom Keyboard Legend Bar
 
     private var bottomKeyboardLegendBar: some View {
-        HStack(spacing: 14) {
+        HStack(spacing: 12) {
             keyHint("↑↓", "选择")
             keyHint("↩", selectedFilter == .snippets ? "展开短语粘贴" : "原格式粘贴")
-            keyHint("⌥↩", "纯文本/OCR粘贴")
+            keyHint("⌥↩", "纯文本/OCR")
+            keyHint("⇧↩", "模拟逐字键入")
             keyHint("⌘1-9", "快贴")
             keyHint("⌘P", "收藏")
             keyHint("⌘⌫", "删除")

@@ -1,10 +1,68 @@
 import AppKit
 import Carbon
 import CoreGraphics
+import CoreImage
 import CryptoKit
 import Foundation
 import Observation
 import SQLite3
+
+public enum ClipboardColorConverter {
+    public static func formats(forHex rawHex: String) -> [(label: String, value: String)] {
+        let cleaned = rawHex.trimmingCharacters(in: .whitespacesAndNewlines)
+            .replacingOccurrences(of: "#", with: "")
+        guard cleaned.count == 6, let val = UInt32(cleaned, radix: 16) else { return [] }
+        let r = Int((val >> 16) & 0xFF)
+        let g = Int((val >> 8) & 0xFF)
+        let b = Int(val & 0xFF)
+        let rf = Double(r) / 255.0
+        let gf = Double(g) / 255.0
+        let bf = Double(b) / 255.0
+
+        let maxC = max(rf, gf, bf)
+        let minC = min(rf, gf, bf)
+        let l = (maxC + minC) / 2.0
+        var h: Double = 0
+        var s: Double = 0
+        let d = maxC - minC
+        if d > 0.0001 {
+            s = l > 0.5 ? d / (2.0 - maxC - minC) : d / (maxC + minC)
+            if maxC == rf {
+                h = (gf - bf) / d + (gf < bf ? 6 : 0)
+            } else if maxC == gf {
+                h = (bf - rf) / d + 2
+            } else {
+                h = (rf - gf) / d + 4
+            }
+            h /= 6.0
+        }
+        let hexUp = "#\(cleaned.uppercased())"
+        return [
+            ("HEX", hexUp),
+            ("SwiftUI", String(format: "Color(red: %.3f, green: %.3f, blue: %.3f)", rf, gf, bf)),
+            ("NSColor", String(format: "NSColor(srgbRed: %.3f, green: %.3f, blue: %.3f, alpha: 1.0)", rf, gf, bf)),
+            ("CSS RGB", "rgb(\(r), \(g), \(b))"),
+            ("CSS HSL", "hsl(\(Int((h * 360).rounded())), \(Int((s * 100).rounded()))%, \(Int((l * 100).rounded()))%)"),
+            ("Tailwind", "bg-[\(hexUp)]")
+        ]
+    }
+}
+
+public enum ClipboardQRGenerator {
+    public static func generateQRImage(from string: String, dimension: CGFloat = 240) -> NSImage? {
+        guard !string.isEmpty,
+              let filter = CIFilter(name: "CIQRCodeGenerator") else { return nil }
+        filter.setValue(Data(string.utf8), forKey: "inputMessage")
+        filter.setValue("M", forKey: "inputCorrectionLevel")
+        guard let output = filter.outputImage else { return nil }
+        let scaleX = dimension / max(output.extent.width, 1)
+        let scaleY = dimension / max(output.extent.height, 1)
+        let scaled = output.transformed(by: CGAffineTransform(scaleX: scaleX, y: scaleY))
+        let ctx = CIContext()
+        guard let cg = ctx.createCGImage(scaled, from: scaled.extent) else { return nil }
+        return NSImage(cgImage: cg, size: NSSize(width: dimension, height: dimension))
+    }
+}
 
 public struct ClipboardEntry: Identifiable, Sendable, Equatable {
     public enum Kind: String, CaseIterable, Sendable {
@@ -38,6 +96,7 @@ public struct ClipboardEntry: Identifiable, Sendable, Equatable {
     public let id: String
     public let kind: Kind
     public let textContent: String?
+    public let hasDeferredPayload: Bool
     public let rtfPath: String?
     public let ocrText: String?
     public let previewTitle: String
@@ -46,12 +105,14 @@ public struct ClipboardEntry: Identifiable, Sendable, Equatable {
     public let sourceBundleID: String?
     public let sourceAppName: String?
     public var isPinned: Bool
+    public var pinboardTag: String?
     public let createdAt: Date
 
     public init(
         id: String,
         kind: Kind,
         textContent: String?,
+        hasDeferredPayload: Bool = false,
         rtfPath: String? = nil,
         ocrText: String? = nil,
         previewTitle: String,
@@ -60,11 +121,13 @@ public struct ClipboardEntry: Identifiable, Sendable, Equatable {
         sourceBundleID: String?,
         sourceAppName: String?,
         isPinned: Bool,
+        pinboardTag: String? = nil,
         createdAt: Date
     ) {
         self.id = id
         self.kind = kind
         self.textContent = textContent
+        self.hasDeferredPayload = hasDeferredPayload
         self.rtfPath = rtfPath
         self.ocrText = ocrText
         self.previewTitle = previewTitle
@@ -73,6 +136,7 @@ public struct ClipboardEntry: Identifiable, Sendable, Equatable {
         self.sourceBundleID = sourceBundleID
         self.sourceAppName = sourceAppName
         self.isPinned = isPinned
+        self.pinboardTag = pinboardTag
         self.createdAt = createdAt
     }
 
@@ -148,12 +212,16 @@ public final class ClipboardService {
 
     private let db: PrismDatabase
     private let decodedImageCache = NSCache<NSString, NSImage>()
+    private let lazyTextCache = NSCache<NSString, NSString>()
     private var pollTimer: DispatchSourceTimer?
     private var currentPollIntervalMs: Int = 350
     private var lastActivityUptime: TimeInterval = ProcessInfo.processInfo.systemUptime
     private var isSystemSleepingOrLocked: Bool = false
     private var workspaceObservers: [NSObjectProtocol] = []
     private var distributedObservers: [NSObjectProtocol] = []
+    private var inlineSnippetKeyMonitor: Any?
+    private var inlineSnippetClickMonitor: Any?
+    private var rollingTypedBuffer: String = ""
     private var lastChangeCount: Int = NSPasteboard.general.changeCount
     private var quickPanel: ClipboardKeyAwarePanel?
     private var suppressNextChangeCount: Int?
@@ -171,6 +239,7 @@ public final class ClipboardService {
     public init(database: PrismDatabase = .shared) {
         self.db = database
         decodedImageCache.countLimit = 80
+        lazyTextCache.countLimit = 40
         ensureColumnsAndTables()
         seedDefaultSnippetsIfNeeded()
         reloadFromDatabase()
@@ -180,6 +249,7 @@ public final class ClipboardService {
     private func ensureColumnsAndTables() {
         db.execute("ALTER TABLE clipboard_items ADD COLUMN rtf_path TEXT;")
         db.execute("ALTER TABLE clipboard_items ADD COLUMN ocr_text TEXT;")
+        db.execute("ALTER TABLE clipboard_items ADD COLUMN pinboard_tag TEXT;")
         db.execute("""
         CREATE TABLE IF NOT EXISTS clipboard_snippets (
             id TEXT PRIMARY KEY,
@@ -225,8 +295,10 @@ public final class ClipboardService {
     public func syncRunningState() {
         if PrismSettings.shared.isClipboardEnabled {
             startMonitoring()
+            syncInlineSnippetMonitor()
         } else {
             stopMonitoring()
+            teardownInlineSnippetMonitor()
             quickPanel?.close()
             quickPanel = nil
         }
@@ -250,6 +322,91 @@ public final class ClipboardService {
         let dnc = DistributedNotificationCenter.default()
         for obs in distributedObservers { dnc.removeObserver(obs) }
         distributedObservers.removeAll()
+    }
+
+    private func syncInlineSnippetMonitor() {
+        guard PrismSettings.shared.isClipboardEnabled,
+              PrismSettings.shared.clipboardInlineSnippetExpansionEnabled else {
+            teardownInlineSnippetMonitor()
+            return
+        }
+        guard inlineSnippetKeyMonitor == nil else { return }
+
+        inlineSnippetClickMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown]) { [weak self] _ in
+            Task { @MainActor in self?.rollingTypedBuffer = "" }
+        }
+        inlineSnippetKeyMonitor = NSEvent.addGlobalMonitorForEvents(matching: .keyDown) { [weak self] event in
+            let keyCode = event.keyCode
+            let flags = event.modifierFlags
+            let chars = event.characters
+            Task { @MainActor in
+                self?.processInlineSnippetKeyEvent(keyCode: keyCode, flags: flags, characters: chars)
+            }
+        }
+    }
+
+    private func teardownInlineSnippetMonitor() {
+        if let m = inlineSnippetKeyMonitor { NSEvent.removeMonitor(m) }
+        if let c = inlineSnippetClickMonitor { NSEvent.removeMonitor(c) }
+        inlineSnippetKeyMonitor = nil
+        inlineSnippetClickMonitor = nil
+        rollingTypedBuffer = ""
+    }
+
+    private func processInlineSnippetKeyEvent(keyCode: UInt16, flags: NSEvent.ModifierFlags, characters: String?) {
+        if flags.contains(.command) || flags.contains(.control) || flags.contains(.option) {
+            rollingTypedBuffer = ""
+            return
+        }
+        if keyCode == UInt16(kVK_Delete) {
+            if !rollingTypedBuffer.isEmpty { rollingTypedBuffer.removeLast() }
+            return
+        }
+        if keyCode == UInt16(kVK_Return) || keyCode == UInt16(kVK_Escape) || keyCode == UInt16(kVK_Tab)
+            || (123...126).contains(Int(keyCode)) {
+            rollingTypedBuffer = ""
+            return
+        }
+        guard let chars = characters, !chars.isEmpty else { return }
+        rollingTypedBuffer.append(chars)
+        if rollingTypedBuffer.count > 24 {
+            rollingTypedBuffer = String(rollingTypedBuffer.suffix(24))
+        }
+
+        for snip in snippets {
+            let kw = snip.keyword.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard kw.count >= 2, rollingTypedBuffer.hasSuffix(kw) else { continue }
+            rollingTypedBuffer = ""
+            replaceTypedKeywordWithSnippet(keywordLength: kw.count, snippet: snip)
+            break
+        }
+    }
+
+    private func replaceTypedKeywordWithSnippet(keywordLength: Int, snippet: ClipboardSnippet) {
+        guard PermissionsCenter.shared.hasAccessibility else { return }
+        let currentClip = NSPasteboard.general.string(forType: .string)
+        let expanded = SnippetVariableExpander.expand(snippet.content, clipboardText: currentClip)
+
+        Task { @MainActor in
+            let src = CGEventSource(stateID: .combinedSessionState)
+            let delKey = CGKeyCode(kVK_Delete)
+            for _ in 0..<keywordLength {
+                CGEvent(keyboardEventSource: src, virtualKey: delKey, keyDown: true)?.post(tap: .cghidEventTap)
+                CGEvent(keyboardEventSource: src, virtualKey: delKey, keyDown: false)?.post(tap: .cghidEventTap)
+            }
+            try? await Task.sleep(for: .milliseconds(30))
+            let pb = NSPasteboard.general
+            pb.clearContents()
+            pb.setString(expanded, forType: .string)
+            self.suppressNextChangeCount = pb.changeCount
+            let keyV = CGKeyCode(kVK_ANSI_V)
+            let down = CGEvent(keyboardEventSource: src, virtualKey: keyV, keyDown: true)
+            down?.flags = .maskCommand
+            let up = CGEvent(keyboardEventSource: src, virtualKey: keyV, keyDown: false)
+            up?.flags = .maskCommand
+            down?.post(tap: .cghidEventTap)
+            up?.post(tap: .cghidEventTap)
+        }
     }
 
     private func schedulePollTimer(intervalMs: Int) {
@@ -793,9 +950,58 @@ public final class ClipboardService {
 
     // MARK: - Copy & Paste Dispatch
 
+    /// Lazily fetches and decrypts full text payload for large deferred items (`>2.4KB`), bounded by `lazyTextCache`.
+    public func loadFullText(for entry: ClipboardEntry) -> String? {
+        if let inline = entry.textContent {
+            return inline
+        }
+        guard entry.hasDeferredPayload else { return nil }
+        if let cached = lazyTextCache.object(forKey: entry.id as NSString) {
+            return cached as String
+        }
+        var fetched: String?
+        db.withConnection { conn in
+            var stmt: OpaquePointer?
+            if sqlite3_prepare_v2(conn, "SELECT text_content FROM clipboard_items WHERE id = ? LIMIT 1;", -1, &stmt, nil) == SQLITE_OK {
+                sqlite3_bind_text(stmt, 1, (entry.id as NSString).utf8String, -1, nil)
+                if sqlite3_step(stmt) == SQLITE_ROW, let raw = Self.columnString(stmt, 0) {
+                    fetched = PrismLocalCrypto.decrypt(raw)
+                }
+            }
+            sqlite3_finalize(stmt)
+        }
+        if let fetched {
+            lazyTextCache.setObject(fetched as NSString, forKey: entry.id as NSString)
+        }
+        return fetched
+    }
+
+    public func setPinboardTag(_ tag: String?, for entry: ClipboardEntry) {
+        let trimmed = tag?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let finalTag = (trimmed?.isEmpty == false) ? trimmed : nil
+        db.withConnection { conn in
+            var stmt: OpaquePointer?
+            let sql = "UPDATE clipboard_items SET pinboard_tag = ?, is_pinned = CASE WHEN ? IS NOT NULL THEN 1 ELSE is_pinned END WHERE id = ?;"
+            if sqlite3_prepare_v2(conn, sql, -1, &stmt, nil) == SQLITE_OK {
+                if let finalTag {
+                    sqlite3_bind_text(stmt, 1, (finalTag as NSString).utf8String, -1, nil)
+                    sqlite3_bind_text(stmt, 2, (finalTag as NSString).utf8String, -1, nil)
+                } else {
+                    sqlite3_bind_null(stmt, 1)
+                    sqlite3_bind_null(stmt, 2)
+                }
+                sqlite3_bind_text(stmt, 3, (entry.id as NSString).utf8String, -1, nil)
+                sqlite3_step(stmt)
+            }
+            sqlite3_finalize(stmt)
+        }
+        reloadFromDatabase()
+    }
+
     public func copyOnly(entry: ClipboardEntry, plainTextOnly: Bool = false) {
         let pb = NSPasteboard.general
         pb.clearContents()
+        let resolvedText = loadFullText(for: entry)
 
         switch entry.kind {
         case .image:
@@ -807,10 +1013,10 @@ public final class ClipboardService {
                 pb.setString(path, forType: .string)
             }
         case .file:
-            if !plainTextOnly, let text = entry.textContent {
+            if !plainTextOnly, let text = resolvedText {
                 let urls = text.split(separator: "\n").map { URL(fileURLWithPath: String($0)) as NSURL }
                 pb.writeObjects(urls)
-            } else if let text = entry.textContent {
+            } else if let text = resolvedText {
                 pb.setString(text, forType: .string)
             }
         case .text, .link, .color:
@@ -819,7 +1025,7 @@ public final class ClipboardService {
                let rawRTF = try? Data(contentsOf: URL(fileURLWithPath: rtfPath)) {
                 pb.setData(PrismLocalCrypto.decryptData(rawRTF), forType: .rtf)
             }
-            if let text = entry.textContent {
+            if let text = resolvedText {
                 pb.setString(text, forType: .string)
             }
         }
@@ -838,6 +1044,38 @@ public final class ClipboardService {
         pb.setString(text, forType: .string)
         suppressNextChangeCount = pb.changeCount
         triggerCommandVPaste()
+    }
+
+    /// Simulates Unicode keyboard keystrokes character-by-character via `CGEvent` (`⇧↩`),
+    /// allowing input into paste-disabled password boxes, VNC sessions, and remote consoles.
+    public func autoTypeToActiveApp(text: String) {
+        guard !text.isEmpty else { return }
+        if let target = previousFrontApp, !target.isTerminated {
+            target.activate(options: [])
+        }
+        guard PermissionsCenter.shared.hasAccessibility else { return }
+        let capped = String(text.prefix(2048))
+
+        Task { @MainActor in
+            try? await Task.sleep(for: .milliseconds(85))
+            let src = CGEventSource(stateID: .combinedSessionState)
+            for ch in capped {
+                if ch == "\n" || ch == "\r" {
+                    let ret = CGKeyCode(kVK_Return)
+                    CGEvent(keyboardEventSource: src, virtualKey: ret, keyDown: true)?.post(tap: .cghidEventTap)
+                    CGEvent(keyboardEventSource: src, virtualKey: ret, keyDown: false)?.post(tap: .cghidEventTap)
+                } else {
+                    var utf16Units = Array(String(ch).utf16)
+                    let down = CGEvent(keyboardEventSource: src, virtualKey: 0, keyDown: true)
+                    down?.keyboardSetUnicodeString(stringLength: utf16Units.count, unicodeString: &utf16Units)
+                    let up = CGEvent(keyboardEventSource: src, virtualKey: 0, keyDown: false)
+                    up?.keyboardSetUnicodeString(stringLength: utf16Units.count, unicodeString: &utf16Units)
+                    down?.post(tap: .cghidEventTap)
+                    up?.post(tap: .cghidEventTap)
+                }
+                try? await Task.sleep(for: .milliseconds(4))
+            }
+        }
     }
 
     public func enqueueToPasteStack(_ entry: ClipboardEntry) {
@@ -862,7 +1100,7 @@ public final class ClipboardService {
     }
 
     public func pasteMergedText(entries: [ClipboardEntry], separator: String = "\n") {
-        let joined = entries.compactMap { $0.textContent ?? $0.ocrText ?? $0.previewTitle }.joined(separator: separator)
+        let joined = entries.compactMap { loadFullText(for: $0) ?? $0.ocrText ?? $0.previewTitle }.joined(separator: separator)
         guard !joined.isEmpty else { return }
         quickPanel?.orderOut(nil)
         pastePlainString(joined)
@@ -888,36 +1126,43 @@ public final class ClipboardService {
     }
 
     public func reloadFromDatabase() {
+        let maxLimit = max(PrismSettings.shared.clipboardMaxItems, 50)
         var loaded: [ClipboardEntry] = []
         db.withConnection { conn in
             let sql = """
-            SELECT id, kind, text_content, rtf_path, ocr_text, preview_title, media_path, content_hash,
-                   source_bundle_id, source_app_name, is_pinned, created_at
+            SELECT id, kind,
+                   CASE WHEN length(text_content) <= 2400 THEN text_content ELSE NULL END,
+                   CASE WHEN length(text_content) > 2400 THEN 1 ELSE 0 END,
+                   rtf_path, ocr_text, preview_title, media_path, content_hash,
+                   source_bundle_id, source_app_name, is_pinned, pinboard_tag, created_at
             FROM clipboard_items
             ORDER BY is_pinned DESC, created_at DESC
-            LIMIT 500;
+            LIMIT \(maxLimit);
             """
             var stmt: OpaquePointer?
             if sqlite3_prepare_v2(conn, sql, -1, &stmt, nil) == SQLITE_OK {
                 while sqlite3_step(stmt) == SQLITE_ROW {
                     let id = Self.columnString(stmt, 0) ?? UUID().uuidString
                     let kindRaw = Self.columnString(stmt, 1) ?? "text"
-                    let textContent = Self.columnString(stmt, 2).map { PrismLocalCrypto.decrypt($0) }
-                    let rtfPath = Self.columnString(stmt, 3)
-                    let ocrText = Self.columnString(stmt, 4).map { PrismLocalCrypto.decrypt($0) }
-                    let preview = PrismLocalCrypto.decrypt(Self.columnString(stmt, 5) ?? "")
-                    let mediaPath = Self.columnString(stmt, 6)
-                    let hash = Self.columnString(stmt, 7) ?? ""
-                    let bundleID = Self.columnString(stmt, 8)
-                    let appName = Self.columnString(stmt, 9)
-                    let pinned = sqlite3_column_int(stmt, 10) != 0
-                    let ts = sqlite3_column_double(stmt, 11)
+                    let inlineText = Self.columnString(stmt, 2).map { PrismLocalCrypto.decrypt($0) }
+                    let deferred = sqlite3_column_int(stmt, 3) != 0
+                    let rtfPath = Self.columnString(stmt, 4)
+                    let ocrText = Self.columnString(stmt, 5).map { PrismLocalCrypto.decrypt($0) }
+                    let preview = PrismLocalCrypto.decrypt(Self.columnString(stmt, 6) ?? "")
+                    let mediaPath = Self.columnString(stmt, 7)
+                    let hash = Self.columnString(stmt, 8) ?? ""
+                    let bundleID = Self.columnString(stmt, 9)
+                    let appName = Self.columnString(stmt, 10)
+                    let pinned = sqlite3_column_int(stmt, 11) != 0
+                    let pinboardTag = Self.columnString(stmt, 12)
+                    let ts = sqlite3_column_double(stmt, 13)
 
                     loaded.append(
                         ClipboardEntry(
                             id: id,
                             kind: ClipboardEntry.Kind(rawValue: kindRaw) ?? .text,
-                            textContent: textContent,
+                            textContent: inlineText,
+                            hasDeferredPayload: deferred,
                             rtfPath: rtfPath,
                             ocrText: ocrText,
                             previewTitle: preview,
@@ -926,6 +1171,7 @@ public final class ClipboardService {
                             sourceBundleID: bundleID,
                             sourceAppName: appName,
                             isPinned: pinned,
+                            pinboardTag: pinboardTag,
                             createdAt: Date(timeIntervalSince1970: ts)
                         )
                     )

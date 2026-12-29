@@ -3,6 +3,7 @@ import AVFoundation
 import AVKit
 import ImageIO
 import Observation
+@preconcurrency import Speech
 import SwiftUI
 import UniformTypeIdentifiers
 
@@ -378,6 +379,9 @@ private struct RecordingTrimStudioView: View {
     @State private var gifFPS: Double = 12
     @State private var enableAutoZoom: Bool
     @State private var zoomScale: Double = PrismSettings.shared.autoZoomScale
+    @State private var audioTrackCount: Int = 0
+    @State private var track0Gain: Double = 1.0
+    @State private var track1Gain: Double = 1.0
     @State private var isExporting: Bool = false
     @State private var statusMessage: String?
 
@@ -422,7 +426,22 @@ private struct RecordingTrimStudioView: View {
                                 .font(.caption.monospacedDigit())
                                 .foregroundStyle(.secondary)
                             Slider(value: $zoomScale, in: 1.25...2.2, step: 0.05)
-                                .frame(width: 110)
+                                .frame(width: 96)
+                        }
+                    }
+
+                    if audioTrackCount >= 1 {
+                        HStack(spacing: 5) {
+                            Image(systemName: "speaker.wave.2.fill").font(.caption)
+                            Text("音轨1 \(Int(track0Gain * 100))%").font(.caption2.monospacedDigit())
+                            Slider(value: $track0Gain, in: 0...1.5).frame(width: 80)
+                        }
+                    }
+                    if audioTrackCount >= 2 {
+                        HStack(spacing: 5) {
+                            Image(systemName: "mic.fill").font(.caption)
+                            Text("麦克风 \(Int(track1Gain * 100))%").font(.caption2.monospacedDigit())
+                            Slider(value: $track1Gain, in: 0...1.5).frame(width: 80)
                         }
                     }
 
@@ -435,6 +454,14 @@ private struct RecordingTrimStudioView: View {
                     }
                     .buttonStyle(.glass)
 
+                    Button {
+                        exportOfflineSRTSubtitles()
+                    } label: {
+                        Label("离线生成 .srt 字幕", systemImage: "captions.bubble")
+                    }
+                    .buttonStyle(.glass)
+                    .disabled(isExporting || audioTrackCount == 0)
+
                     Spacer()
 
                     if isExporting {
@@ -445,6 +472,7 @@ private struct RecordingTrimStudioView: View {
                         Text(statusMessage)
                             .font(.caption)
                             .foregroundStyle(.secondary)
+                            .lineLimit(1)
                     }
 
                     Button("导出裁剪后 GIF") {
@@ -471,6 +499,9 @@ private struct RecordingTrimStudioView: View {
                 totalSeconds = secs
                 trimEnd = secs
             }
+            if let aTracks = try? await asset.loadTracks(withMediaType: .audio) {
+                audioTrackCount = aTracks.count
+            }
         }
     }
 
@@ -482,27 +513,42 @@ private struct RecordingTrimStudioView: View {
         guard save.runModal() == .OK, let outURL = save.url else { return }
 
         isExporting = true
-        statusMessage = enableAutoZoom ? "正在渲染点击平滑缩放 (Auto-Zoom) MP4..." : "正在硬件无损裁剪导出 MP4..."
+        statusMessage = enableAutoZoom ? "正在渲染点击平滑缩放 (Auto-Zoom) MP4..." : "正在导出 MP4..."
         let start = CMTime(seconds: trimStart, preferredTimescale: 600)
         let end = CMTime(seconds: trimEnd, preferredTimescale: 600)
-        let range = CMTimeRange(start: start, end: end)
+        let range = CMTimeRange(start: start, duration: CMTimeSubtract(end, start))
         let useZoom = enableAutoZoom && !clickEvents.isEmpty
+        let customAudioGain = abs(track0Gain - 1.0) > 0.01 || abs(track1Gain - 1.0) > 0.01
         let scaleFactor = CGFloat(zoomScale)
         let clicks = clickEvents
         let tStart = trimStart
         let tEnd = trimEnd
+        let g0 = Float(min(max(track0Gain, 0), 1.5))
+        let g1 = Float(min(max(track1Gain, 0), 1.5))
 
         Task { @MainActor in
             defer { isExporting = false }
             try? FileManager.default.removeItem(at: outURL)
             let asset = AVURLAsset(url: videoURL)
 
-            let preset = useZoom ? AVAssetExportPresetHighestQuality : AVAssetExportPresetPassthrough
+            let preset = (useZoom || customAudioGain) ? AVAssetExportPresetHighestQuality : AVAssetExportPresetPassthrough
             guard let session = AVAssetExportSession(asset: asset, presetName: preset) else {
                 statusMessage = "无法创建导出会话"
                 return
             }
             session.timeRange = range
+
+            if customAudioGain, let aTracks = try? await asset.loadTracks(withMediaType: .audio), !aTracks.isEmpty {
+                let mix = AVMutableAudioMix()
+                var paramsList: [AVAudioMixInputParameters] = []
+                for (idx, tr) in aTracks.enumerated() {
+                    let p = AVMutableAudioMixInputParameters(track: tr)
+                    p.setVolume(idx == 0 ? g0 : g1, at: .zero)
+                    paramsList.append(p)
+                }
+                mix.inputParameters = paramsList
+                session.audioMix = mix
+            }
 
             if useZoom, let videoTrack = try? await asset.loadTracks(withMediaType: .video).first {
                 let naturalSize = (try? await videoTrack.load(.naturalSize)) ?? CGSize(width: 1920, height: 1080)
@@ -528,6 +574,118 @@ private struct RecordingTrimStudioView: View {
         }
     }
 
+    private func exportOfflineSRTSubtitles() {
+        let save = NSSavePanel()
+        save.nameFieldStringValue = "\(videoURL.deletingPathExtension().lastPathComponent).srt"
+        guard save.runModal() == .OK, let outURL = save.url else { return }
+
+        isExporting = true
+        statusMessage = "正在调用本机 Speech 离线识别语音并生成 .srt 字幕..."
+        let srcURL = videoURL
+
+        Task { @MainActor in
+            defer { isExporting = false }
+            let authorized = await withCheckedContinuation { (cont: CheckedContinuation<Bool, Never>) in
+                SFSpeechRecognizer.requestAuthorization { status in
+                    cont.resume(returning: status == .authorized)
+                }
+            }
+            guard authorized else {
+                statusMessage = "未授予语音识别权限，请在系统设置开启后重试"
+                return
+            }
+
+            do {
+                let srtContent = try await Self.transcribeURLToSRT(url: srcURL)
+                guard !srtContent.isEmpty else {
+                    statusMessage = "视频音轨中未识别到清晰人声"
+                    return
+                }
+                try srtContent.write(to: outURL, atomically: true, encoding: .utf8)
+                statusMessage = "已生成字幕 \(outURL.lastPathComponent)"
+                NSWorkspace.shared.activateFileViewerSelecting([outURL])
+            } catch {
+                statusMessage = "语音转字幕失败：\(error.localizedDescription)"
+            }
+        }
+    }
+
+    private nonisolated static func transcribeURLToSRT(url: URL) async throws -> String {
+        guard let recognizer = SFSpeechRecognizer(locale: Locale(identifier: "zh-CN")) ?? SFSpeechRecognizer(),
+              recognizer.isAvailable else {
+            throw NSError(domain: "PrismSpeech", code: 1, userInfo: [NSLocalizedDescriptionKey: "本机语音识别引擎当前不可用"])
+        }
+        let request = SFSpeechURLRecognitionRequest(url: url)
+        if recognizer.supportsOnDeviceRecognition {
+            request.requiresOnDeviceRecognition = true
+        }
+        request.shouldReportPartialResults = false
+
+        return try await withCheckedThrowingContinuation { cont in
+            final class ResumeGuard: @unchecked Sendable {
+                private let lock = NSLock()
+                private var resumed = false
+                func tryConsume() -> Bool {
+                    lock.withLock {
+                        if resumed { return false }
+                        resumed = true
+                        return true
+                    }
+                }
+            }
+            let once = ResumeGuard()
+            _ = recognizer.recognitionTask(with: request) { result, error in
+                if let error {
+                    if once.tryConsume() { cont.resume(throwing: error) }
+                    return
+                }
+                guard let result, result.isFinal else { return }
+                guard once.tryConsume() else { return }
+
+                let segments = result.bestTranscription.segments
+                var cues: [(start: TimeInterval, end: TimeInterval, text: String)] = []
+                var curStart: TimeInterval = 0
+                var curEnd: TimeInterval = 0
+                var curText = ""
+
+                for seg in segments {
+                    let segEnd = seg.timestamp + max(seg.duration, 0.25)
+                    if curText.isEmpty {
+                        curStart = seg.timestamp
+                        curEnd = segEnd
+                        curText = seg.substring
+                    } else if (segEnd - curStart <= 4.2) && (curText.count + seg.substring.count <= 24) {
+                        let sep = (curText.last?.isASCII == true && seg.substring.first?.isASCII == true) ? " " : ""
+                        curText += sep + seg.substring
+                        curEnd = segEnd
+                    } else {
+                        cues.append((curStart, max(curEnd, curStart + 0.6), curText))
+                        curStart = seg.timestamp
+                        curEnd = segEnd
+                        curText = seg.substring
+                    }
+                }
+                if !curText.isEmpty {
+                    cues.append((curStart, max(curEnd, curStart + 0.8), curText))
+                }
+
+                let formatted = cues.enumerated().map { idx, cue in
+                    "\(idx + 1)\n\(formatSRTTimestamp(cue.start)) --> \(formatSRTTimestamp(cue.end))\n\(cue.text)\n"
+                }.joined(separator: "\n")
+                cont.resume(returning: formatted)
+            }
+        }
+    }
+
+    private nonisolated static func formatSRTTimestamp(_ seconds: TimeInterval) -> String {
+        let totalMS = max(Int((seconds * 1000).rounded()), 0)
+        let hrs = totalMS / 3_600_000
+        let mins = (totalMS % 3_600_000) / 60_000
+        let secs = (totalMS % 60_000) / 1000
+        let ms = totalMS % 1000
+        return String(format: "%02d:%02d:%02d,%03d", hrs, mins, secs, ms)
+    }
+
     private func buildAutoZoomVideoComposition(
         track: AVAssetTrack,
         naturalSize: CGSize,
@@ -536,11 +694,7 @@ private struct RecordingTrimStudioView: View {
         trimEnd: Double,
         clicks: [RecordedClickEvent],
         zoomScale: CGFloat
-    ) -> AVMutableVideoComposition {
-        let videoComp = AVMutableVideoComposition()
-        videoComp.renderSize = naturalSize
-        videoComp.frameDuration = CMTime(value: 1, timescale: 60)
-
+    ) -> AVVideoComposition {
         let instruction = AVMutableVideoCompositionInstruction()
         instruction.timeRange = CMTimeRange(start: .zero, duration: duration)
 
@@ -600,8 +754,12 @@ private struct RecordingTrimStudioView: View {
         }
 
         instruction.layerInstructions = [layerInst]
-        videoComp.instructions = [instruction]
-        return videoComp
+
+        var config = AVVideoComposition.Configuration()
+        config.renderSize = naturalSize
+        config.frameDuration = CMTime(value: 1, timescale: 60)
+        config.instructions = [instruction]
+        return AVVideoComposition(configuration: config)
     }
 
     private func exportTrimmedGIF() {

@@ -38,6 +38,8 @@
     <string>Prism 录屏功能需要访问麦克风以录制讲解配音。</string>
     <key>NSCameraUsageDescription</key>
     <string>Prism 录屏功能需要访问摄像头以展示画中画人像。</string>
+    <key>NSSpeechRecognitionUsageDescription</key>
+    <string>Prism 使用本机离线语音识别引擎为录屏视频自动生成本地 .srt 字幕文件，音频绝不上传云端。</string>
     <key>CFBundleDocumentTypes</key>
     <array>
         <dict>

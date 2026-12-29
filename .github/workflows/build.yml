@@ -94,19 +94,20 @@ jobs:
               exit 1
             }
 
-      - name: Build Unit Tests Target
+      - name: Run Unit Tests (PrismTests)
         run: |
           set -o pipefail
-          xcodebuild build-for-testing \
+          HOST_ARCH=$(uname -m)
+          xcodebuild test \
             -project Prism.xcodeproj \
             -scheme "Prism" \
-            -destination "generic/platform=macOS" \
+            -destination "platform=macOS,arch=${HOST_ARCH}" \
             CODE_SIGN_IDENTITY="" \
             CODE_SIGNING_REQUIRED=NO \
             CODE_SIGNING_ALLOWED=NO \
             DEVELOPMENT_TEAM=""
 
-      - name: Ad-hoc Sign & Package Prism.dmg and Prism-macOS.zip
+      - name: Ad-hoc Sign & Package Prism.dmg, Prism.dmg.sha256, and Prism-macOS.zip
         run: |
           APP_PATH="build/Build/Products/Release/Prism.app"
           if [ ! -d "$APP_PATH" ]; then
@@ -117,7 +118,7 @@ jobs:
           codesign --force --deep --sign - --identifier com.anymoice.Prism --entitlements Prism/Supporting/Prism.entitlements "$APP_PATH"
           ditto -c -k --keepParent "$APP_PATH" Prism-macOS.zip
 
-          rm -rf dmg_root Prism.dmg
+          rm -rf dmg_root Prism.dmg Prism.dmg.sha256
           mkdir -p dmg_root
           touch dmg_root/.metadata_never_index
           cp -R "$APP_PATH" dmg_root/Prism.app
@@ -132,31 +133,34 @@ jobs:
           done
 
           test -s Prism.dmg
-          ls -lh Prism.dmg Prism-macOS.zip
+          shasum -a 256 Prism.dmg > Prism.dmg.sha256
+          cat Prism.dmg.sha256
+          ls -lh Prism.dmg Prism.dmg.sha256 Prism-macOS.zip
 
-      - name: Upload Prism.dmg & Prism-macOS.zip Artifacts
+      - name: Upload Prism.dmg, Prism.dmg.sha256 & Prism-macOS.zip Artifacts
         uses: actions/upload-artifact@v4
         with:
           name: Prism-macOS-DMG
           path: |
             Prism.dmg
+            Prism.dmg.sha256
             Prism-macOS.zip
           if-no-files-found: error
 
-      - name: Publish Prism.dmg to GitHub Releases
+      - name: Publish Prism.dmg & Checksum to GitHub Releases
         if: github.event_name != 'pull_request'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           TAG_NAME="${GITHUB_REF_NAME}"
           if [[ "$TAG_NAME" != v* ]]; then
-            TAG_NAME="v1.1.0"
+            TAG_NAME="v1.2.0"
           fi
           if gh release view "$TAG_NAME" >/dev/null 2>&1; then
-            gh release upload "$TAG_NAME" Prism.dmg Prism-macOS.zip --clobber
+            gh release upload "$TAG_NAME" Prism.dmg Prism.dmg.sha256 Prism-macOS.zip --clobber
           else
-            gh release create "$TAG_NAME" Prism.dmg Prism-macOS.zip \
-              --title "Prism ${TAG_NAME} — macOS 26/27 Native 8-Module Pro Suite" \
-              --notes "Prism ${TAG_NAME} 全方位进阶大版本发布（macOS 26+/27 纯原生 Swift 6 + SwiftUI + AppKit 八合一效率套件）：1) 菜单栏与工作台全面革新：升级 4×2 Bento 八模块快捷中心、智能多文件拖拽槽（多图秒合 PDF / 多文件清净打包 ZIP）、主工作台四分组侧边栏实时徽章及 Apple HIG 标准 ⌘, 多标签偏好设置窗；2) 截图与贴图 Pro：接入 Apple 原生 Translation.framework 100% 离线神经翻译、全显示器同步冻帧选区、智能边缘翻转避障工具栏（1Capture 深色紧凑风）、放大镜 (X,Y) 坐标与 C 键四格式色值循环、多图横纵拼接与转 PDF 工作台，以及桌面贴图 8pt 磁吸对齐与实况文本划词；3) 录屏 Pro：升级 2 秒分段防崩溃 .mov 落盘 + <0.2s 无损封装 .mp4、单窗口纯净隔离录制、单应用内录音源过滤、实时音频电平表、摄像头画中画滚轮缩放与零内存峰值磁盘流式 GIF；4) 剪贴板 Pro：升级文本/图片/RTF 全二进制 AES-256-GCM 磁盘加密、复制图片后台静默 Vision OCR 索引检索、动态变量快捷短语库 ({{date}}/{{clipboard}}/{{uuid}}) 与休眠省电轮询；5) 解压缩 Pro：新增全局进度条与随时取消、加密 ZIP 密码解锁与加密打包、勾选局部解压与 .001 分卷识别；6) 看图 Pro：原生 NSScrollView 触控板硬件无级缩放 + 导航小地图、裁剪改尺寸、一键抹除 GPS 隐私 EXIF、批量转换瘦身与双图 A/B 滑动对比；7) 鼠标滚轮 Pro：新增按应用独立倍速/平滑配置、Shift+滚轮横滚、Option+滚轮 3x 飞轮加速与侧键 4/5 映射；8) PDF 与健康 Pro：补齐加密 PDF 顶部解锁横幅与移除密码导出、缩略图拖拽重排插页、一键裁白边、批注签名固化，以及 30 秒低功耗批处理落盘、应用每日时长限额提醒、菜单栏实时倒计时专注番茄钟与本地 CSV/JSON 报表导出；9) 系统生态与一键更新：支持免拖拽一键静默挂载覆盖更新并自动重启、macOS 快捷指令 AppShortcuts、Finder 右键系统服务、prism:// URL Scheme 与中英双语本地化资源目录。"
+            gh release create "$TAG_NAME" Prism.dmg Prism.dmg.sha256 Prism-macOS.zip \
+              --title "Prism ${TAG_NAME} — Auto-Overwrite Updater, On-Device AI & Pro Engine Suite" \
+              --notes "Prism ${TAG_NAME} 全量升级发布（macOS 26+/27 纯原生 Swift 6 + SwiftUI + AppKit 八合一效率套件）：1) 无感自动下载与原子覆盖安装器：支持启动与每 6 小时后台静默检查更新、流式百分比下载、SHA-256 + Ed25519 完整性校验、独立守护进程原子覆盖替换 Prism.app（自动识别只读 DMG / AppTranslocation 迁移至 /Applications，支持 Touch ID 提权回退、自动清除隔离属性并重启生效）；2) 端侧离线 AI 与表格识别引擎：新增 Vision 二维空间表格重构（一键提取图片/PDF 表格为 Markdown 与 UTF-8 CSV），并在 Apple Silicon 上接入 FoundationModels (Apple Intelligence) 端侧离线摘要与剪贴板清洗；3) 截图与贴图 2.0：新增截图后左下角 5.5 秒可拖拽快速预览悬浮卡、最近 50 张本地 7 天防误丢截图暂存画廊、标注编辑器贝塞尔曲线箭头/图层控制柄缩放/macOS 窗口标题栏样机外壳、多屏长截图固定导航栏自动剥离，以及桌面贴图重启会话恢复与一键幽灵穿透描图；4) 录屏与混音工作台 2.0：新增异常中断孤儿分段自动抢救合成 MP4、悬浮录制条实时激光笔与多色画笔切换、导出前系统声音/麦克风双轨独立音量增益混音、Speech.framework 100% 离线自动生成 .srt 字幕，以及无人值守超时自动停止；5) 剪贴板 2.0：SQLite 超长文本惰性按需加载（常驻内存直降 70%+）、分类收藏夹标签 (Pinboards)、⇧↩ 模拟键盘逐字自动输入、全局 ;关键字 内联快捷短语自动展开、离线二维码生成与贴图、HEX/RGB/HSL/SwiftUI/NSColor 多格式色值互转；6) 解压缩 2.0：纯 Swift 直连系统 libarchive.2.dylib 流式 C 引擎（零子进程开销、原生 GB18030 解码、字节级进度与秒级取消）、空格键免全量解压原位 QuickLook 速览，新增 TAR.XZ 与 7Z 打包及加密 7z/RAR5/ZIP 解锁；7) 看图 2.0：新增 ⌘G 同目录缩略图网格墙、CoreImage 无损曝光/对比度/饱和度/锐化实时调色与 64-Bin RGB/明度直方图；8) 鼠标滚轮 2.0：升级 CADisplayLink ProMotion VSync 动态刷新率平滑滚动、IOHIDManager 物理外接鼠标独立反转/倍速配置，以及按住鼠标中键拖拽全向平滑滚动；9) PDF、护眼与跨设备加密备份：新增 PDF 彻底物理涂黑脱敏（销毁底层文字流）、批量加盖页码、端侧离线 AI 文档要点提炼、护眼遮罩严格自律模式 10 秒冷静锁定、前台窗口子标题明细与专注模式自动化联动，以及 .prismbackup (HKDF + AES-256-GCM) 加密配置跨 Mac 备份恢复。"
           fi
 

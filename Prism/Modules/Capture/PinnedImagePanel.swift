@@ -17,14 +17,36 @@ public final class PinnedImageManager {
     public private(set) var allHidden: Bool = false
     public private(set) var lastClosedImage: NSImage?
 
+    private struct PersistedPinItem: Codable {
+        let fileName: String
+        let x: CGFloat
+        let y: CGFloat
+        let width: CGFloat
+        let height: CGFloat
+        let alpha: CGFloat
+        let isClickThrough: Bool
+    }
+
+    private let sessionDir: URL = {
+        let d = PrismDatabase.shared.appSupportDirectory.appendingPathComponent("PinnedSessions", isDirectory: true)
+        try? FileManager.default.createDirectory(at: d, withIntermediateDirectories: true)
+        return d
+    }()
+
     private init() {}
 
-    public func pin(image: NSImage, at origin: CGPoint? = nil, initialNote: String = "") {
+    public func pin(
+        image: NSImage,
+        at origin: CGPoint? = nil,
+        explicitSize: NSSize? = nil,
+        initialNote: String = "",
+        persist: Bool = true
+    ) {
         let size = image.size
         let screenFrame = NSScreen.main?.visibleFrame ?? NSRect(x: 100, y: 100, width: 1200, height: 800)
         let clampedWidth = min(max(size.width, 180), screenFrame.width * 0.65)
         let scale = size.width > 0 ? (clampedWidth / size.width) : 1.0
-        let targetSize = NSSize(width: max(size.width * scale, 180), height: max(size.height * scale, 110))
+        let targetSize = explicitSize ?? NSSize(width: max(size.width * scale, 180), height: max(size.height * scale, 110))
         let resolvedOrigin = origin ?? CGPoint(
             x: screenFrame.midX - targetSize.width / 2,
             y: screenFrame.midY - targetSize.height / 2
@@ -37,10 +59,14 @@ public final class PinnedImageManager {
         ) { [weak self] closed, closedImage in
             self?.lastClosedImage = closedImage
             self?.activePanels.removeAll { $0 === closed }
+            self?.persistActiveSession()
         }
         activePanels.append(panel)
         allHidden = false
         panel.orderFrontRegardless()
+        if persist {
+            persistActiveSession()
+        }
     }
 
     /// Pins clipboard image, OR if clipboard holds text, renders it as a crisp desktop memo card!
@@ -80,6 +106,7 @@ public final class PinnedImageManager {
         for panel in activePanels {
             panel.setClickThrough(false)
         }
+        persistActiveSession()
     }
 
     public func closeAll() {
@@ -88,6 +115,59 @@ public final class PinnedImageManager {
         }
         activePanels.removeAll()
         allHidden = false
+        persistActiveSession()
+    }
+
+    public func persistActiveSession() {
+        guard PrismSettings.shared.restorePinnedImagesOnLaunch else { return }
+        let manifestURL = sessionDir.appendingPathComponent("session.json")
+        if let existing = try? FileManager.default.contentsOfDirectory(at: sessionDir, includingPropertiesForKeys: nil) {
+            for f in existing { try? FileManager.default.removeItem(at: f) }
+        }
+        var items: [PersistedPinItem] = []
+        for (idx, panel) in activePanels.enumerated() {
+            guard let tiff = panel.currentPinnedImage.tiffRepresentation,
+                  let rep = NSBitmapImageRep(data: tiff),
+                  let png = rep.representation(using: .png, properties: [:]) else { continue }
+            let name = "pin-\(idx).png"
+            try? png.write(to: sessionDir.appendingPathComponent(name), options: .atomic)
+            let fr = panel.frame
+            items.append(PersistedPinItem(
+                fileName: name,
+                x: fr.origin.x,
+                y: fr.origin.y,
+                width: fr.width,
+                height: fr.height,
+                alpha: panel.alphaValue,
+                isClickThrough: panel.isLockedClickThrough
+            ))
+        }
+        if let data = try? JSONEncoder().encode(items) {
+            try? data.write(to: manifestURL, options: .atomic)
+        }
+    }
+
+    public func restorePersistedSessionIfEnabled() {
+        guard PrismSettings.shared.restorePinnedImagesOnLaunch, activePanels.isEmpty else { return }
+        let manifestURL = sessionDir.appendingPathComponent("session.json")
+        guard let data = try? Data(contentsOf: manifestURL),
+              let items = try? JSONDecoder().decode([PersistedPinItem].self, from: data) else { return }
+        for item in items {
+            let url = sessionDir.appendingPathComponent(item.fileName)
+            guard let img = NSImage(contentsOf: url) else { continue }
+            pin(
+                image: img,
+                at: CGPoint(x: item.x, y: item.y),
+                explicitSize: NSSize(width: item.width, height: item.height),
+                persist: false
+            )
+            if let last = activePanels.last {
+                last.alphaValue = item.alpha
+                if item.isClickThrough {
+                    last.setClickThrough(true)
+                }
+            }
+        }
     }
 
     /// Pure magnetic snap calculation (8pt threshold against screen visibleFrame and sibling frames).
@@ -176,6 +256,9 @@ public final class PinnedImagePanel: NSPanel {
     private let baseSize: NSSize
     private var isClickThrough: Bool = false
     private let onCloseCallback: (PinnedImagePanel, NSImage) -> Void
+
+    public var currentPinnedImage: NSImage { pinnedImage }
+    public var isLockedClickThrough: Bool { isClickThrough }
 
     public init(
         image: NSImage,
@@ -540,6 +623,11 @@ private struct PinnedImageContentView: View {
                 onLiveTextModeChanged(isLiveTextActive)
             }
             Button("离线 OCR 一键提取全文") { onOCR() }
+            Button("识别表格为 Markdown / CSV (Excel)") {
+                if let cg = image.cgImage(forProposedRect: nil, context: nil, hints: nil) {
+                    CaptureTableExtractorCoordinator.shared.extractAndPresent(cgImage: cg)
+                }
+            }
             Button("离线神经截图翻译（图片覆盖 / 双语文本）") {
                 if let cg = image.cgImage(forProposedRect: nil, context: nil, hints: nil) {
                     ScreenshotTranslationCoordinator.shared.translateAndPresent(cgImage: cg)
@@ -572,8 +660,14 @@ private struct PinnedImageContentView: View {
                 Button("80%") { opacity = 0.8; onOpacityChange(0.8) }
                 Button("60%") { opacity = 0.6; onOpacityChange(0.6) }
                 Button("40%") { opacity = 0.4; onOpacityChange(0.4) }
+                Button("25%") { opacity = 0.25; onOpacityChange(0.25) }
             }
 
+            Button("开启幽灵描图穿透模式（45% 半透明 + 鼠标穿透，菜单栏可一键解锁）") {
+                opacity = 0.45
+                onOpacityChange(0.45)
+                onToggleClickThrough()
+            }
             Button("启用鼠标穿透锁定") { onToggleClickThrough() }
 
             Divider()

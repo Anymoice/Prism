@@ -124,5 +124,45 @@ public struct PrismShortcutsProvider: AppShortcutsProvider {
             shortTitle: "专注番茄钟",
             systemImageName: "timer"
         )
+        AppShortcut(
+            intent: PrismOpenCaptureGalleryIntent(),
+            phrases: [
+                "打开 \(.applicationName) 截图暂存画廊",
+                "Open \(.applicationName) capture gallery"
+            ],
+            shortTitle: "截图暂存画廊",
+            systemImageName: "photo.stack"
+        )
+    }
+}
+
+public struct PrismOpenCaptureGalleryIntent: AppIntent {
+    public static var title: LocalizedStringResource { "打开 Prism 最近截图暂存画廊" }
+    public static var description: IntentDescription { IntentDescription("呼出 Prism 最近 50 张本地截图画廊，支持二次标注、贴图与表格提取。") }
+    public static var openAppWhenRun: Bool { true }
+
+    public init() {}
+
+    @MainActor
+    public func perform() async throws -> some IntentResult {
+        CaptureHistoryManager.shared.openGalleryWindow()
+        return .result()
+    }
+}
+
+public struct PrismSetFocusModePolicyIntent: AppIntent {
+    public static var title: LocalizedStringResource { "设置 Prism 专注模式免打扰联动" }
+    public static var description: IntentDescription { IntentDescription("与 macOS 专注模式自动化联动，开启或解除护眼休息遮罩免打扰顺延。") }
+    public static var openAppWhenRun: Bool { false }
+
+    @Parameter(title: "专注期间顺延护眼遮罩", default: true)
+    public var deferBreaks: Bool
+
+    public init() {}
+
+    @MainActor
+    public func perform() async throws -> some IntentResult {
+        WellnessCoordinator.shared.focusModeDeferBreaks = deferBreaks
+        return .result()
     }
 }

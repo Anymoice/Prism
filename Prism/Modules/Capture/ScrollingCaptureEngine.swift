@@ -88,27 +88,48 @@ public final class ScrollingCaptureEngine {
     // MARK: - Scrolling Capture Loop
 
     private func runCaptureLoop() async {
-        guard let screen = NSScreen.main ?? NSScreen.screens.first else {
+        let targetCenter = CGPoint(x: targetRegionInScreenPoints.midX, y: targetRegionInScreenPoints.midY)
+        guard let screen = NSScreen.screens.first(where: { $0.frame.contains(targetCenter) })
+                ?? NSScreen.screens.first(where: { $0.frame.intersects(targetRegionInScreenPoints) })
+                ?? NSScreen.main
+                ?? NSScreen.screens.first else {
             finishAndDeliver()
             return
         }
         let scale = screen.backingScaleFactor
 
-        // Convert AppKit bottom-left screen rect into CoreGraphics top-left display rect
+        // Convert AppKit bottom-left screen rect into CoreGraphics top-left display-local rect
         let cgRegion = CGRect(
             x: targetRegionInScreenPoints.origin.x - screen.frame.origin.x,
             y: screen.frame.maxY - targetRegionInScreenPoints.maxY,
             width: targetRegionInScreenPoints.width,
             height: targetRegionInScreenPoints.height
         )
+        // Global CG cursor target for wheel events on primary or secondary monitor
+        let primaryHeight = NSScreen.screens.first?.frame.height ?? screen.frame.height
+        let globalCGCenter = CGPoint(
+            x: targetRegionInScreenPoints.midX,
+            y: primaryHeight - targetRegionInScreenPoints.midY
+        )
 
         var unchangedStreak = 0
         let maxFrames = 60
+        var previousRawFrame: CGImage?
 
         while !Task.isCancelled && isCapturing && frameCount < maxFrames {
-            if let frame = await captureSingleRegionFrame(cgRegion: cgRegion, screen: screen, scale: scale) {
+            if let rawFrame = await captureSingleRegionFrame(cgRegion: cgRegion, screen: screen, scale: scale) {
+                var effectiveNext = rawFrame
+                if direction == .vertical, let prev = previousRawFrame {
+                    let stickyTop = Self.detectStickyHeaderHeight(prev: prev, next: rawFrame)
+                    if stickyTop >= 8 && stickyTop < rawFrame.height / 2,
+                       let stripped = rawFrame.cropping(to: CGRect(x: 0, y: stickyTop, width: rawFrame.width, height: rawFrame.height - stickyTop)) {
+                        effectiveNext = stripped
+                    }
+                }
+                previousRawFrame = rawFrame
+
                 if let current = stitchedCGImage {
-                    if let merged = Self.stitch(base: current, next: frame, direction: direction) {
+                    if let merged = Self.stitch(base: current, next: effectiveNext, direction: direction) {
                         stitchedCGImage = merged
                         frameCount += 1
                         unchangedStreak = 0
@@ -117,21 +138,20 @@ public final class ScrollingCaptureEngine {
                         unchangedStreak += 1
                     }
                 } else {
-                    stitchedCGImage = frame
+                    stitchedCGImage = rawFrame
                     frameCount = 1
-                    updatePreview(frame, scale: scale)
+                    updatePreview(rawFrame, scale: scale)
                 }
             }
 
             if autoScrollEnabled {
                 if unchangedStreak >= 3 {
-                    // Reached end of scrollable content
                     break
                 }
-                sendScrollPulse(at: cgRegion)
+                sendScrollPulse(atGlobalPoint: globalCGCenter)
             }
 
-            try? await Task.sleep(for: .milliseconds(340))
+            try? await Task.sleep(for: .milliseconds(320))
         }
 
         if isCapturing && !Task.isCancelled && autoScrollEnabled {
@@ -150,7 +170,10 @@ public final class ScrollingCaptureEngine {
     private func captureSingleRegionFrame(cgRegion: CGRect, screen: NSScreen, scale: CGFloat) async -> CGImage? {
         do {
             let shareable = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
-            guard let display = shareable.displays.first else { return nil }
+            let screenID = screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? CGDirectDisplayID
+            guard let display = shareable.displays.first(where: { $0.displayID == screenID }) ?? shareable.displays.first else {
+                return nil
+            }
             let excluded = shareable.windows.filter {
                 $0.owningApplication?.bundleIdentifier == Bundle.main.bundleIdentifier
             }
@@ -168,8 +191,7 @@ public final class ScrollingCaptureEngine {
         }
     }
 
-    private func sendScrollPulse(at cgRegion: CGRect) {
-        let center = CGPoint(x: cgRegion.midX, y: cgRegion.midY)
+    private func sendScrollPulse(atGlobalPoint center: CGPoint) {
         CGWarpMouseCursorPosition(center)
         let scrollAmount: Int32 = -6
         let event: CGEvent?
@@ -307,8 +329,44 @@ public final class ScrollingCaptureEngine {
         return 0
     }
 
+    /// Detects stationary sticky navbars/headers at the top of `next` compared against `prev` (unit-testable).
+    public static func detectStickyHeaderHeight(prev: CGImage, next: CGImage) -> Int {
+        guard prev.width == next.width, prev.height == next.height else { return 0 }
+        let maxCheckH = min(prev.height / 3, 180)
+        guard maxCheckH >= 12 else { return 0 }
+        let sampleW = min(max(prev.width / 2, 16), 140)
+        guard let prevBytes = sampleStripBytes(image: prev, cropY: 0, cropH: maxCheckH, sampleW: sampleW),
+              let nextBytes = sampleStripBytes(image: next, cropY: 0, cropH: maxCheckH, sampleW: sampleW) else {
+            return 0
+        }
+
+        let rowStride = sampleW * 4
+        var stickyRows = 0
+        for row in 0..<maxCheckH {
+            var diffSum = 0
+            var count = 0
+            let base = row * rowStride
+            for x in stride(from: 0, to: rowStride, by: 4) {
+                diffSum += abs(Int(prevBytes[base + x]) - Int(nextBytes[base + x]))
+                diffSum += abs(Int(prevBytes[base + x + 1]) - Int(nextBytes[base + x + 1]))
+                diffSum += abs(Int(prevBytes[base + x + 2]) - Int(nextBytes[base + x + 2]))
+                count += 3
+            }
+            let avg = count > 0 ? (diffSum / count) : 255
+            if avg <= 4 {
+                stickyRows = row + 1
+            } else if row > 8 {
+                break
+            }
+        }
+        return stickyRows
+    }
+
     private static func sampleStripBytes(image: CGImage, cropY: Int, cropH: Int, sampleW: Int) -> [UInt8]? {
-        guard let cropped = image.cropping(to: CGRect(x: 0, y: cropY, width: image.width, height: cropH)) else { return nil }
+        // Exclude left 6% border and right 12% scrollbar margin so moving scrollbars never skew SAD overlap matching
+        let insetLeft = image.width > 80 ? Int(Double(image.width) * 0.06) : 0
+        let interiorW = image.width > 80 ? max(Int(Double(image.width) * 0.82), 16) : image.width
+        guard let cropped = image.cropping(to: CGRect(x: insetLeft, y: cropY, width: interiorW, height: cropH)) else { return nil }
         return resizeToBytes(image: cropped, width: sampleW, height: cropH)
     }
 

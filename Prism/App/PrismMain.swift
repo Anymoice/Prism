@@ -133,6 +133,9 @@ public struct PrismStandardPreferencesView: View {
                     }
                 }
                 Toggle("选区时显示 5x 像素放大镜、坐标与色值 (C 键切换格式)", isOn: $settings.showCaptureMagnifierLoupe)
+                Toggle("截图完成后左下角弹出可拖拽快速预览悬浮卡", isOn: $settings.showCaptureQuickAccessOverlay)
+                Toggle("保留最近 50 张截图到本地 7 天防误丢画廊", isOn: $settings.keepCaptureHistoryGallery)
+                Toggle("重启软件后自动恢复未关闭的置顶贴图会话", isOn: $settings.restorePinnedImagesOnLaunch)
                 Toggle("纯净桌面截图模式（自动隐藏桌面图标与杂项窗口，仅保留目标窗口与壁纸）", isOn: $settings.captureCleanDesktopMode)
                 Toggle("截图快门提示音", isOn: $settings.playCaptureShutterSound)
                 Toggle("导出时默认附加 1px 描边", isOn: $settings.screenshotOnePixelBorder)
@@ -150,6 +153,12 @@ public struct PrismStandardPreferencesView: View {
                     Text("60 FPS").tag(60)
                     Text("120 FPS (ProMotion)").tag(120)
                 }
+                Picker("无人值守自动停止上限", selection: $settings.recorderAutoStopMinutes) {
+                    Text("不限制时长").tag(0)
+                    Text("30 分钟自动停止").tag(30)
+                    Text("60 分钟自动停止").tag(60)
+                    Text("120 分钟自动停止").tag(120)
+                }
                 Toggle("免驱动系统内录音频", isOn: $settings.recordSystemAudio)
                 Toggle("同步录制麦克风与实时电平表", isOn: $settings.recordMicrophone)
                 Toggle("点击自动平滑缩放 (Auto-Zoom)", isOn: $settings.enableAutoZoomOnRecordingClick)
@@ -158,10 +167,16 @@ public struct PrismStandardPreferencesView: View {
         .formStyle(.grouped)
     }
 
+    @State private var backupStatusMessage: String?
+
     private var clipboardAndArchiveTab: some View {
         Form {
-            Section("剪贴板加密与保留策略") {
+            Section("剪贴板加密、内联短语与保留策略") {
                 Toggle("使用 AES-256-GCM 加密文本、图片与富文本落盘数据", isOn: $settings.clipboardLocalEncryptionEnabled)
+                Toggle("开启全局 ;关键字 内联短语自动展开（在任意输入框键入 ;keyword 自动替换）", isOn: $settings.clipboardInlineSnippetExpansionEnabled)
+                    .onChange(of: settings.clipboardInlineSnippetExpansionEnabled) { _, _ in
+                        ClipboardService.shared.syncRunningState()
+                    }
                 Stepper("历史保留天数：\(settings.clipboardRetentionDays) 天", value: $settings.clipboardRetentionDays, in: 1...365)
                 Stepper("最大保留条数：\(settings.clipboardMaxItems) 条", value: $settings.clipboardMaxItems, in: 50...5000, step: 50)
                 HStack {
@@ -182,29 +197,64 @@ public struct PrismStandardPreferencesView: View {
                 }
                 Toggle("打包时自动剔除 .DS_Store 与 __MACOSX 隐藏元数据", isOn: $settings.stripMacMetadataOnCompress)
             }
+
+            Section("加密配置备份与跨 Mac 迁移 (.prismbackup)") {
+                HStack {
+                    Button("导出加密配置备份...") {
+                        backupStatusMessage = PrismBackupService.runInteractiveExport()
+                    }
+                    Button("从备份恢复配置...") {
+                        backupStatusMessage = PrismBackupService.runInteractiveImport()
+                    }
+                    Spacer()
+                }
+                if let backupStatusMessage {
+                    Text(backupStatusMessage)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+            }
         }
         .formStyle(.grouped)
     }
 
     private var permissionsAndUpdatesTab: some View {
         Form {
-            Section("GitHub Releases 自动更新") {
+            Section("GitHub Releases 自动检查与无感覆盖安装") {
                 HStack {
                     VStack(alignment: .leading, spacing: 2) {
                         Text("Prism v\(updater.currentVersion) (Build \(updater.currentBuildNumber))")
                             .font(.headline)
-                        Text("支持一键挂载 DMG 静默覆盖更新并自动重启")
+                        Text("支持 SHA-256 校验、独立守护脚本原子替换 .app 覆盖安装并自动重启")
                             .font(.caption)
                             .foregroundStyle(.secondary)
                     }
                     Spacer()
-                    Button("检查更新") {
-                        Task { await updater.checkForUpdates(userInitiated: true) }
+                    Button("仅检查") {
+                        Task { await updater.checkForUpdates(userInitiated: true, installImmediatelyIfFound: false) }
                     }
+                    Button("检查并自动覆盖更新") {
+                        Task { await updater.checkForUpdates(userInitiated: true, installImmediatelyIfFound: true) }
+                    }
+                    .buttonStyle(.borderedProminent)
                 }
-                Toggle("启动时自动检查新版本", isOn: Bindable(updater).autoCheckEnabled)
+                Toggle("启动及每 6 小时后台自动检查新版本", isOn: Bindable(updater).autoCheckEnabled)
+                Toggle("发现新版本时自动下载、校验并覆盖安装重启（录屏中自动延后）", isOn: Bindable(updater).autoInstallEnabled)
 
-                if case .updateAvailable(let release) = updater.state {
+                switch updater.state {
+                case .idle:
+                    EmptyView()
+                case .checking:
+                    HStack(spacing: 8) {
+                        ProgressView().controlSize(.small)
+                        Text("正在查询 GitHub Releases 最新版本...")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                case .upToDate(let v):
+                    Label("当前已是最新版本 (v\(v))", systemImage: "checkmark.circle.fill")
+                        .foregroundStyle(.green)
+                case .updateAvailable(let release):
                     HStack {
                         Text("发现新版本 \(release.tagName)")
                             .font(.subheadline.bold())
@@ -218,14 +268,40 @@ public struct PrismStandardPreferencesView: View {
                             Task { await updater.downloadAndMountDMG(for: release) }
                         }
                     }
-                } else if case .upToDate(let v) = updater.state {
-                    Label("当前已是最新版本 (v\(v))", systemImage: "checkmark.circle.fill")
-                        .foregroundStyle(.green)
-                } else if case .installing(let release) = updater.state {
+                case .downloading(let progress, let release):
+                    VStack(alignment: .leading, spacing: 4) {
+                        ProgressView(value: progress)
+                        Text("正在下载 Prism-\(release.tagName).dmg (\(Int(progress * 100))%)...")
+                            .font(.caption.monospacedDigit())
+                            .foregroundStyle(.secondary)
+                    }
+                case .verifying(let release):
                     HStack(spacing: 8) {
                         ProgressView().controlSize(.small)
-                        Text("正在静默安装 Prism \(release.tagName) 并准备自动重启...")
+                        Text("正在校验 Prism \(release.tagName) SHA-256 完整性摘要...")
+                            .font(.caption)
                     }
+                case .installing(let release):
+                    HStack(spacing: 8) {
+                        ProgressView().controlSize(.small)
+                        Text("正在启动独立守护进程原子覆盖安装 Prism \(release.tagName)，即将自动重启...")
+                            .font(.caption.weight(.medium))
+                            .foregroundStyle(.blue)
+                    }
+                case .downloaded(let localDMG, let release):
+                    HStack {
+                        Label("安装包 \(release.tagName) 已就绪", systemImage: "checkmark.seal.fill")
+                            .foregroundStyle(.green)
+                        Spacer()
+                        Button("立即覆盖安装并重启") {
+                            Task { await updater.installUpdateAndRelaunch(localDMG: localDMG, for: release) }
+                        }
+                        .buttonStyle(.borderedProminent)
+                    }
+                case .failed(let msg):
+                    Label(msg, systemImage: "exclamationmark.triangle.fill")
+                        .font(.caption)
+                        .foregroundStyle(.orange)
                 }
             }
 
@@ -236,7 +312,7 @@ public struct PrismStandardPreferencesView: View {
                 permissionStatusRow("辅助功能（滚轮与自动粘贴）", granted: permissions.hasAccessibility) {
                     _ = permissions.requestAccessibilityIfNeeded(prompt: true)
                 }
-                permissionStatusRow("输入监控（按键回显）", granted: permissions.hasInputMonitoring) {
+                permissionStatusRow("输入监控（按键回显与内联短语）", granted: permissions.hasInputMonitoring) {
                     if !permissions.requestInputMonitoringIfNeeded(prompt: true) {
                         permissions.openSystemSettingsPane("Privacy_ListenEvent")
                     }

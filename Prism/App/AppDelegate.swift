@@ -36,6 +36,8 @@ public enum PrismURLRouter {
         case toggleMouseScroll
         case triggerBreak
         case togglePomodoro
+        case openCaptureGallery
+        case checkAndInstallUpdate
         case openWorkspace(PrismWorkspaceSection)
     }
 
@@ -54,8 +56,13 @@ public enum PrismURLRouter {
             case "fullscreen", "full": return .captureFullScreen
             case "ocr": return .captureOCR
             case "translate": return .captureTranslate
+            case "gallery", "history": return .openCaptureGallery
             default: return .captureArea
             }
+        case "gallery", "history":
+            return .openCaptureGallery
+        case "update", "upgrade":
+            return .checkAndInstallUpdate
         case "translate":
             return .captureTranslate
         case "ocr":
@@ -87,10 +94,15 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegat
     private var workspaceWindow: NSWindow?
     private var onboardingWindow: NSWindow?
     private var outsideClickMonitor: Any?
+    private var appearanceObservation: NSKeyValueObservation?
 
     public func applicationDidFinishLaunching(_ notification: Notification) {
+        if ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] != nil {
+            return
+        }
         NSApp.servicesProvider = self
         setupStatusBarItem()
+        observeSystemAppearanceForAdaptiveIcon()
         bindGlobalHotKeys()
         syncAllBackgroundModules()
 
@@ -106,10 +118,34 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegat
         WellnessCoordinator.shared.onMenuBarTitleChanged = { [weak self] badgeText in
             self?.updateStatusItemBadge(badgeText)
         }
+
+        // Restore persisted desktop pins & recover any interrupted fragmented screen recordings
+        PinnedImageManager.shared.restorePersistedSessionIfEnabled()
+        ScreenRecorderEngine.shared.scanAndRecoverOrphanedRecordingsOnLaunch()
+
         GitHubUpdateChecker.shared.checkOnLaunchIfEnabled()
 
         if !PrismSettings.shared.hasCompletedOnboarding {
             presentOnboardingWindow()
+        }
+    }
+
+    private func observeSystemAppearanceForAdaptiveIcon() {
+        applyAdaptiveDockIcon(for: NSApp.effectiveAppearance)
+        appearanceObservation = NSApp.observe(\.effectiveAppearance, options: [.new]) { [weak self] app, _ in
+            let appearance = app.effectiveAppearance
+            Task { @MainActor in
+                self?.applyAdaptiveDockIcon(for: appearance)
+            }
+        }
+    }
+
+    private func applyAdaptiveDockIcon(for appearance: NSAppearance) {
+        let isDark = appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+        if isDark, let darkIcon = NSImage(named: "PrismDockIconDark") {
+            NSApp.applicationIconImage = darkIcon
+        } else {
+            NSApp.applicationIconImage = nil
         }
     }
 
@@ -155,6 +191,13 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegat
             WellnessCoordinator.shared.triggerBreakNow(kind: .micro)
         case .togglePomodoro:
             WellnessCoordinator.shared.toggleFocusPomodoro()
+        case .openCaptureGallery:
+            CaptureHistoryManager.shared.openGalleryWindow()
+        case .checkAndInstallUpdate:
+            openMainWorkspace(section: .settings)
+            Task {
+                await GitHubUpdateChecker.shared.checkForUpdates(userInitiated: true, installImmediatelyIfFound: true)
+            }
         case .openWorkspace(let section):
             openMainWorkspace(section: section)
         }
@@ -318,7 +361,9 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegat
         menu.addItem(.separator())
 
         menu.addItem(makeMenuItem("打开 Prism 主工作台", action: #selector(menuOpenWorkspace)))
-        menu.addItem(makeMenuItem("模块开关、快捷键与检查更新...", action: #selector(menuOpenSettings)))
+        menu.addItem(makeMenuItem("最近截图暂存画廊", action: #selector(menuOpenCaptureGallery)))
+        menu.addItem(makeMenuItem("检查更新并自动覆盖安装...", action: #selector(menuCheckAndInstallUpdate)))
+        menu.addItem(makeMenuItem("模块开关、快捷键与偏好设置...", action: #selector(menuOpenSettings)))
         menu.addItem(.separator())
         menu.addItem(makeMenuItem("退出 Prism", action: #selector(menuQuit)))
 
@@ -356,6 +401,13 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegat
     @objc private func menuOpenClipboard() { ClipboardService.shared.toggleQuickPanel() }
     @objc private func menuCommandPalette() { CommandPaletteCoordinator.shared.toggle() }
     @objc private func menuOpenWorkspace() { openMainWorkspace(section: .wellness) }
+    @objc private func menuOpenCaptureGallery() { CaptureHistoryManager.shared.openGalleryWindow() }
+    @objc private func menuCheckAndInstallUpdate() {
+        openMainWorkspace(section: .settings)
+        Task {
+            await GitHubUpdateChecker.shared.checkForUpdates(userInitiated: true, installImmediatelyIfFound: true)
+        }
+    }
     @objc private func menuOpenSettings() { openMainWorkspace(section: .settings) }
     @objc private func menuQuit() { NSApplication.shared.terminate(nil) }
 

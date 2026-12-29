@@ -35,6 +35,7 @@ public struct AnnotationItem: Identifiable, Sendable {
         case select = "选择/移动"
         case remark = "批注气泡"
         case arrow = "箭头"
+        case curvedArrow = "曲线箭头"
         case rectangle = "矩形"
         case ellipse = "椭圆"
         case pen = "画笔"
@@ -55,6 +56,7 @@ public struct AnnotationItem: Identifiable, Sendable {
             case .select: return "cursorarrow"
             case .remark: return "text.bubble.fill"
             case .arrow: return "arrow.up.right"
+            case .curvedArrow: return "scribble"
             case .rectangle: return "rectangle"
             case .ellipse: return "circle"
             case .pen: return "pencil.tip"
@@ -118,16 +120,19 @@ public struct AnnotationEditorView: View {
     @State private var activeDraft: AnnotationItem?
     @State private var selectedItemID: UUID?
     @State private var dragMoveOriginItem: AnnotationItem?
+    @State private var draggingHandleIsStart: Bool?
     @State private var nextStepNumber: Int = 1
     @State private var pendingText: String = "这里需要修改"
 
-    // Beautify Styling & Watermark
+    // Beautify Styling, macOS Window Chrome Shell & Watermark
     @State private var showStyleInspector: Bool = false
     @State private var backdropPreset: BackdropPreset = .none
     @State private var backdropPadding: CGFloat = 42
     @State private var cornerRadius: CGFloat = 14
     @State private var enableShadow: Bool = true
     @State private var enableOnePixelBorder: Bool = PrismSettings.shared.screenshotOnePixelBorder
+    @State private var enableMacWindowChrome: Bool = false
+    @State private var windowChromeTitle: String = "Prism Studio"
     @State private var enableWatermark: Bool = false
     @State private var watermarkText: String = PrismSettings.shared.defaultWatermarkText
     @State private var watermarkOpacity: Double = 0.45
@@ -254,7 +259,48 @@ public struct AnnotationEditorView: View {
 
             GlassEffectContainer(spacing: 8) {
                 HStack(spacing: 8) {
-                    if selectedTool == .text || selectedTool == .remark {
+                    if let selID = selectedItemID,
+                       let selIdx = items.firstIndex(where: { $0.id == selID }) {
+                        if items[selIdx].tool == .text || items[selIdx].tool == .remark {
+                            TextField("编辑选中文字...", text: $items[selIdx].textValue)
+                                .textFieldStyle(.roundedBorder)
+                                .frame(width: 150)
+                        }
+                        Button {
+                            var copy = items[selIdx]
+                            let shiftedStart = CGPoint(x: min(copy.start.x + 0.03, 0.96), y: min(copy.start.y + 0.03, 0.96))
+                            let shiftedEnd = CGPoint(x: min(copy.end.x + 0.03, 0.96), y: min(copy.end.y + 0.03, 0.96))
+                            copy = AnnotationItem(
+                                tool: copy.tool,
+                                start: shiftedStart,
+                                end: shiftedEnd,
+                                points: copy.points.map { CGPoint(x: min($0.x + 0.03, 0.98), y: min($0.y + 0.03, 0.98)) },
+                                color: copy.color,
+                                lineWidth: copy.lineWidth,
+                                stepNumber: copy.tool == .stepBadge ? nextStepNumber : copy.stepNumber,
+                                textValue: copy.textValue
+                            )
+                            if copy.tool == .stepBadge { nextStepNumber += 1 }
+                            items.append(copy)
+                            selectedItemID = copy.id
+                            statusBanner = "已复制选中图层"
+                        } label: {
+                            Label("复制图层", systemImage: "plus.square.on.square")
+                        }
+                        .buttonStyle(.glass)
+                        .keyboardShortcut("d", modifiers: [.command])
+
+                        Button {
+                            items.removeAll { $0.id == selectedItemID }
+                            selectedItemID = nil
+                            statusBanner = "已删除选中图层"
+                        } label: {
+                            Label("删除选中", systemImage: "trash")
+                        }
+                        .buttonStyle(.glass)
+                        .tint(.red)
+                        .keyboardShortcut(.delete, modifiers: [])
+                    } else if selectedTool == .text || selectedTool == .remark {
                         HStack(spacing: 6) {
                             Text(selectedTool == .remark ? "批注内容:" : "文字:")
                                 .font(.caption)
@@ -274,17 +320,13 @@ public struct AnnotationEditorView: View {
                     .disabled(isProcessingVision)
                     .help("自动识别手机号/邮箱/API Key/IP 并添加马赛克图层")
 
-                    if selectedItemID != nil {
-                        Button {
-                            items.removeAll { $0.id == selectedItemID }
-                            selectedItemID = nil
-                            statusBanner = "已删除选中图层"
-                        } label: {
-                            Label("删除选中", systemImage: "trash")
-                        }
-                        .buttonStyle(.glass)
-                        .tint(.red)
+                    Button {
+                        CaptureTableExtractorCoordinator.shared.extractAndPresent(cgImage: currentBaseCGImage)
+                    } label: {
+                        Label("表格转MD", systemImage: "tablecells")
                     }
+                    .buttonStyle(.glass)
+                    .help("离线提取图片表格为 Markdown / CSV 及端侧 AI 要点摘要")
 
                     Button {
                         runRemoveBackground()
@@ -299,7 +341,7 @@ public struct AnnotationEditorView: View {
                             showStyleInspector.toggle()
                         }
                     } label: {
-                        Label("美化与水印", systemImage: "sparkles.rectangle.stack")
+                        Label("美化与套壳", systemImage: "sparkles.rectangle.stack")
                     }
                     .buttonStyle(.glass)
                     .tint(showStyleInspector ? .accentColor : nil)
@@ -338,12 +380,12 @@ public struct AnnotationEditorView: View {
         }
     }
 
-    // MARK: - Right Beautify & Watermark Styling Inspector
+    // MARK: - Right Beautify, macOS Window Chrome Shell & Watermark Styling Inspector
 
     private var styleInspectorPanel: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 14) {
-                Text("美化衬底与边框")
+                Text("美化衬底与设备套壳")
                     .font(.subheadline.bold())
 
                 LazyVGrid(columns: [GridItem(.adaptive(minimum: 70))], spacing: 8) {
@@ -384,6 +426,13 @@ public struct AnnotationEditorView: View {
                     Toggle("投影深度", isOn: $enableShadow).font(.caption)
                 }
 
+                Toggle("macOS 窗口标题栏套壳", isOn: $enableMacWindowChrome).font(.caption)
+                if enableMacWindowChrome {
+                    TextField("窗口标题", text: $windowChromeTitle)
+                        .textFieldStyle(.roundedBorder)
+                        .font(.caption)
+                }
+
                 Toggle("1px 精致边框", isOn: $enableOnePixelBorder).font(.caption)
 
                 Divider()
@@ -394,6 +443,11 @@ public struct AnnotationEditorView: View {
                 VStack(alignment: .leading, spacing: 4) {
                     Text("画笔/箭头线宽: \(Int(strokeWidth)) px").font(.caption)
                     Slider(value: $strokeWidth, in: 2...14)
+                        .onChange(of: strokeWidth) { _, newVal in
+                            if let selID = selectedItemID, let idx = items.firstIndex(where: { $0.id == selID }) {
+                                items[idx].lineWidth = newVal
+                            }
+                        }
                 }
 
                 Toggle("添加文字水印", isOn: $enableWatermark).font(.caption)
@@ -427,6 +481,7 @@ public struct AnnotationEditorView: View {
             size: NSSize(width: processedBase.width, height: processedBase.height)
         )
         let hasBackdrop = backdropPreset != .none
+        let effectiveRadius = (hasBackdrop || enableMacWindowChrome) ? max(cornerRadius, 10) : 0
 
         return ZStack {
             if hasBackdrop {
@@ -435,126 +490,179 @@ public struct AnnotationEditorView: View {
                     startPoint: .topLeading,
                     endPoint: .bottomTrailing
                 )
-                .clipShape(RoundedRectangle(cornerRadius: cornerRadius + 8, style: .continuous))
+                .clipShape(RoundedRectangle(cornerRadius: effectiveRadius + 8, style: .continuous))
             }
 
-            GeometryReader { proxy in
-                ZStack {
-                    Image(nsImage: nsImage)
-                        .resizable()
-                        .aspectRatio(contentMode: .fit)
-                        .clipShape(RoundedRectangle(cornerRadius: hasBackdrop ? cornerRadius : 0, style: .continuous))
-                        .overlay(
-                            RoundedRectangle(cornerRadius: hasBackdrop ? cornerRadius : 0, style: .continuous)
-                                .strokeBorder(.primary.opacity(enableOnePixelBorder ? 0.28 : 0), lineWidth: 1)
-                        )
-                        .shadow(color: .black.opacity(hasBackdrop && enableShadow ? 0.34 : 0), radius: 20, y: 12)
-
-                    // Spotlight dimming mask if any spotlight annotations exist
-                    let spotlights = (items + (activeDraft.map { [$0] } ?? [])).filter { $0.tool == .spotlight }
-                    if !spotlights.isEmpty {
-                        Canvas { ctx, size in
-                            var full = Path(CGRect(origin: .zero, size: size))
-                            for spot in spotlights {
-                                let rect = rectFromNormalized(spot.start, spot.end, in: size)
-                                full.addRoundedRect(in: rect, cornerSize: CGSize(width: 8, height: 8))
-                            }
-                            ctx.fill(full, with: .color(.black.opacity(0.55)), style: FillStyle(eoFill: true))
-                        }
-                        .allowsHitTesting(false)
+            VStack(spacing: 0) {
+                if enableMacWindowChrome {
+                    HStack(spacing: 7) {
+                        Circle().fill(Color(red: 1.0, green: 0.37, blue: 0.34)).frame(width: 11, height: 11)
+                        Circle().fill(Color(red: 1.0, green: 0.74, blue: 0.18)).frame(width: 11, height: 11)
+                        Circle().fill(Color(red: 0.16, green: 0.78, blue: 0.25)).frame(width: 11, height: 11)
+                        Spacer()
+                        Text(windowChromeTitle)
+                            .font(.system(size: 11.5, weight: .semibold))
+                            .foregroundStyle(.white.opacity(0.85))
+                        Spacer()
+                        Color.clear.frame(width: 46, height: 11)
                     }
+                    .padding(.horizontal, 14)
+                    .frame(height: 30)
+                    .background(Color(red: 0.15, green: 0.16, blue: 0.19))
+                }
 
-                    // Vector annotations + Zoom Loupes + Watermark
-                    Canvas { context, size in
-                        let allItems = items + (activeDraft.map { [$0] } ?? [])
-                        for item in allItems {
-                            draw(item: item, in: &context, canvasSize: size, sourceImage: processedBase)
-                            if item.id == selectedItemID {
-                                let bounds = boundingRect(for: item, in: size).insetBy(dx: -6, dy: -6)
-                                context.stroke(
-                                    Path(roundedRect: bounds, cornerRadius: 6),
-                                    with: .color(.cyan),
-                                    style: StrokeStyle(lineWidth: 1.5, dash: [5, 3])
+                GeometryReader { proxy in
+                    ZStack {
+                        Image(nsImage: nsImage)
+                            .resizable()
+                            .aspectRatio(contentMode: .fit)
+
+                        // Spotlight dimming mask if any spotlight annotations exist
+                        let spotlights = (items + (activeDraft.map { [$0] } ?? [])).filter { $0.tool == .spotlight }
+                        if !spotlights.isEmpty {
+                            Canvas { ctx, size in
+                                var full = Path(CGRect(origin: .zero, size: size))
+                                for spot in spotlights {
+                                    let rect = rectFromNormalized(spot.start, spot.end, in: size)
+                                    full.addRoundedRect(in: rect, cornerSize: CGSize(width: 8, height: 8))
+                                }
+                                ctx.fill(full, with: .color(.black.opacity(0.55)), style: FillStyle(eoFill: true))
+                            }
+                            .allowsHitTesting(false)
+                        }
+
+                        // Vector annotations + Endpoint Resize Handles + Zoom Loupes + Watermark
+                        Canvas { context, size in
+                            let allItems = items + (activeDraft.map { [$0] } ?? [])
+                            for item in allItems {
+                                draw(item: item, in: &context, canvasSize: size, sourceImage: processedBase)
+                                if item.id == selectedItemID {
+                                    let bounds = boundingRect(for: item, in: size).insetBy(dx: -6, dy: -6)
+                                    context.stroke(
+                                        Path(roundedRect: bounds, cornerRadius: 6),
+                                        with: .color(.cyan),
+                                        style: StrokeStyle(lineWidth: 1.5, dash: [5, 3])
+                                    )
+                                    if item.tool != .pen && item.tool != .stepBadge && item.tool != .text {
+                                        let h1 = denormalize(item.start, in: size)
+                                        let h2 = denormalize(item.end, in: size)
+                                        for hp in [h1, h2] {
+                                            let handleRect = CGRect(x: hp.x - 5.5, y: hp.y - 5.5, width: 11, height: 11)
+                                            context.fill(Path(ellipseIn: handleRect), with: .color(.white))
+                                            context.stroke(Path(ellipseIn: handleRect), with: .color(.cyan), lineWidth: 2.2)
+                                        }
+                                    }
+                                }
+                            }
+
+                            if enableWatermark && !watermarkText.isEmpty {
+                                context.draw(
+                                    Text(watermarkText)
+                                        .font(.system(size: 15, weight: .semibold, design: .rounded))
+                                        .foregroundStyle(.white.opacity(watermarkOpacity)),
+                                    at: CGPoint(x: size.width - 14, y: size.height - 14),
+                                    anchor: .bottomTrailing
                                 )
                             }
                         }
+                        .contentShape(Rectangle())
+                        .gesture(
+                            DragGesture(minimumDistance: 0)
+                                .onChanged { value in
+                                    let normStart = normalize(value.startLocation, in: proxy.size)
+                                    let normEnd = normalize(value.location, in: proxy.size)
 
-                        if enableWatermark && !watermarkText.isEmpty {
-                            context.draw(
-                                Text(watermarkText)
-                                    .font(.system(size: 15, weight: .semibold, design: .rounded))
-                                    .foregroundStyle(.white.opacity(watermarkOpacity)),
-                                at: CGPoint(x: size.width - 14, y: size.height - 14),
-                                anchor: .bottomTrailing
-                            )
-                        }
-                    }
-                    .contentShape(Rectangle())
-                    .gesture(
-                        DragGesture(minimumDistance: 0)
-                            .onChanged { value in
-                                let normStart = normalize(value.startLocation, in: proxy.size)
-                                let normEnd = normalize(value.location, in: proxy.size)
+                                    if selectedTool == .select {
+                                        if dragMoveOriginItem == nil && draggingHandleIsStart == nil {
+                                            // First check if dragging start/end resize handle of currently selected item
+                                            if let selID = selectedItemID,
+                                               let selItem = items.first(where: { $0.id == selID }),
+                                               selItem.tool != .pen && selItem.tool != .stepBadge && selItem.tool != .text {
+                                                let p1 = denormalize(selItem.start, in: proxy.size)
+                                                let p2 = denormalize(selItem.end, in: proxy.size)
+                                                if hypot(value.startLocation.x - p1.x, value.startLocation.y - p1.y) <= 13 {
+                                                    draggingHandleIsStart = true
+                                                    dragMoveOriginItem = selItem
+                                                } else if hypot(value.startLocation.x - p2.x, value.startLocation.y - p2.y) <= 13 {
+                                                    draggingHandleIsStart = false
+                                                    dragMoveOriginItem = selItem
+                                                }
+                                            }
+                                            if draggingHandleIsStart == nil {
+                                                if let hit = hitTestItem(at: value.startLocation, in: proxy.size) {
+                                                    selectedItemID = hit.id
+                                                    dragMoveOriginItem = hit
+                                                } else {
+                                                    selectedItemID = nil
+                                                }
+                                            }
+                                        }
+                                        if let origin = dragMoveOriginItem,
+                                           let idx = items.firstIndex(where: { $0.id == origin.id }) {
+                                            if let isStartHandle = draggingHandleIsStart {
+                                                if isStartHandle {
+                                                    items[idx].start = normEnd
+                                                } else {
+                                                    items[idx].end = normEnd
+                                                }
+                                            } else {
+                                                let dx = normEnd.x - normStart.x
+                                                let dy = normEnd.y - normStart.y
+                                                items[idx].start = CGPoint(x: origin.start.x + dx, y: origin.start.y + dy)
+                                                items[idx].end = CGPoint(x: origin.end.x + dx, y: origin.end.y + dy)
+                                                items[idx].points = origin.points.map { CGPoint(x: $0.x + dx, y: $0.y + dy) }
+                                            }
+                                        }
+                                        return
+                                    }
 
-                                if selectedTool == .select {
-                                    if dragMoveOriginItem == nil {
-                                        if let hit = hitTestItem(at: value.startLocation, in: proxy.size) {
-                                            selectedItemID = hit.id
-                                            dragMoveOriginItem = hit
-                                        } else {
-                                            selectedItemID = nil
+                                    if activeDraft == nil {
+                                        activeDraft = AnnotationItem(
+                                            tool: selectedTool,
+                                            start: normStart,
+                                            end: normEnd,
+                                            points: [normStart, normEnd],
+                                            color: strokeColor,
+                                            lineWidth: strokeWidth,
+                                            stepNumber: nextStepNumber,
+                                            textValue: pendingText
+                                        )
+                                    } else {
+                                        activeDraft?.end = normEnd
+                                        if selectedTool == .pen {
+                                            activeDraft?.points.append(normEnd)
                                         }
                                     }
-                                    if let origin = dragMoveOriginItem,
-                                       let idx = items.firstIndex(where: { $0.id == origin.id }) {
-                                        let dx = normEnd.x - normStart.x
-                                        let dy = normEnd.y - normStart.y
-                                        items[idx].start = CGPoint(x: origin.start.x + dx, y: origin.start.y + dy)
-                                        items[idx].end = CGPoint(x: origin.end.x + dx, y: origin.end.y + dy)
-                                        items[idx].points = origin.points.map { CGPoint(x: $0.x + dx, y: $0.y + dy) }
+                                }
+                                .onEnded { _ in
+                                    if selectedTool == .select {
+                                        dragMoveOriginItem = nil
+                                        draggingHandleIsStart = nil
+                                        return
                                     }
-                                    return
-                                }
-
-                                if activeDraft == nil {
-                                    activeDraft = AnnotationItem(
-                                        tool: selectedTool,
-                                        start: normStart,
-                                        end: normEnd,
-                                        points: [normStart, normEnd],
-                                        color: strokeColor,
-                                        lineWidth: strokeWidth,
-                                        stepNumber: nextStepNumber,
-                                        textValue: pendingText
-                                    )
-                                } else {
-                                    activeDraft?.end = normEnd
-                                    if selectedTool == .pen {
-                                        activeDraft?.points.append(normEnd)
+                                    if let finalized = activeDraft {
+                                        items.append(finalized)
+                                        redoStack.removeAll()
+                                        if finalized.tool == .stepBadge {
+                                            nextStepNumber += 1
+                                        }
                                     }
+                                    activeDraft = nil
                                 }
-                            }
-                            .onEnded { _ in
-                                if selectedTool == .select {
-                                    dragMoveOriginItem = nil
-                                    return
-                                }
-                                if let finalized = activeDraft {
-                                    items.append(finalized)
-                                    redoStack.removeAll()
-                                    if finalized.tool == .stepBadge {
-                                        nextStepNumber += 1
-                                    }
-                                }
-                                activeDraft = nil
-                            }
-                    )
+                        )
+                    }
                 }
+                .aspectRatio(
+                    CGFloat(processedBase.width) / CGFloat(max(processedBase.height, 1)),
+                    contentMode: .fit
+                )
             }
-            .aspectRatio(
-                CGFloat(processedBase.width) / CGFloat(max(processedBase.height, 1)),
-                contentMode: .fit
+            .clipShape(RoundedRectangle(cornerRadius: effectiveRadius, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: effectiveRadius, style: .continuous)
+                    .strokeBorder(.primary.opacity(enableOnePixelBorder ? 0.28 : 0), lineWidth: 1)
             )
+            .shadow(color: .black.opacity((hasBackdrop || enableMacWindowChrome) && enableShadow ? 0.34 : 0), radius: 20, y: 12)
             .padding(hasBackdrop ? backdropPadding : 0)
         }
     }
@@ -697,6 +805,24 @@ public struct AnnotationEditorView: View {
             path.addLine(to: CGPoint(x: p2.x + headLength * cos(angle - .pi * 0.82), y: p2.y + headLength * sin(angle - .pi * 0.82)))
             context.stroke(path, with: .color(item.color), style: StrokeStyle(lineWidth: item.lineWidth, lineCap: .round))
 
+        case .curvedArrow:
+            let mid = CGPoint(x: (p1.x + p2.x) / 2, y: (p1.y + p2.y) / 2)
+            let dx = p2.x - p1.x
+            let dy = p2.y - p1.y
+            let dist = max(hypot(dx, dy), 1)
+            let bend = min(dist * 0.28, 80)
+            let ctrl = CGPoint(x: mid.x - (dy / dist) * bend, y: mid.y + (dx / dist) * bend)
+            var path = Path()
+            path.move(to: p1)
+            path.addQuadCurve(to: p2, control: ctrl)
+            let tangentAngle = atan2(p2.y - ctrl.y, p2.x - ctrl.x)
+            let headLength: CGFloat = 17
+            path.move(to: p2)
+            path.addLine(to: CGPoint(x: p2.x + headLength * cos(tangentAngle + .pi * 0.82), y: p2.y + headLength * sin(tangentAngle + .pi * 0.82)))
+            path.move(to: p2)
+            path.addLine(to: CGPoint(x: p2.x + headLength * cos(tangentAngle - .pi * 0.82), y: p2.y + headLength * sin(tangentAngle - .pi * 0.82)))
+            context.stroke(path, with: .color(item.color), style: StrokeStyle(lineWidth: item.lineWidth, lineCap: .round))
+
         case .stepBadge:
             let badgeRect = CGRect(x: p1.x - 15, y: p1.y - 15, width: 30, height: 30)
             context.fill(Path(ellipseIn: badgeRect), with: .color(item.color))
@@ -814,7 +940,7 @@ public struct AnnotationEditorView: View {
     private func renderFinalNSImage() -> NSImage? {
         let hasBackdrop = backdropPreset != .none
         let exportWidth = CGFloat(currentBaseCGImage.width) + (hasBackdrop ? backdropPadding * 2 : 0)
-        let exportHeight = CGFloat(currentBaseCGImage.height) + (hasBackdrop ? backdropPadding * 2 : 0)
+        let exportHeight = CGFloat(currentBaseCGImage.height) + (hasBackdrop ? backdropPadding * 2 : 0) + (enableMacWindowChrome ? 30 : 0)
         let renderer = ImageRenderer(
             content: annotatedCanvas.frame(width: exportWidth, height: exportHeight)
         )

@@ -90,6 +90,8 @@ public enum ArchiveEngine {
     public enum ArchiveFormat: String, CaseIterable, Identifiable, Sendable {
         case zip = "ZIP (通用 / 支持密码加密)"
         case tarGz = "TAR.GZ"
+        case tarXz = "TAR.XZ (高压缩率)"
+        case sevenZip = "7Z (高压缩归档)"
         case aar = "AAR (Apple 原生极速归档)"
 
         public var id: String { rawValue }
@@ -98,6 +100,8 @@ public enum ArchiveEngine {
             switch self {
             case .zip: return "zip"
             case .tarGz: return "tar.gz"
+            case .tarXz: return "tar.xz"
+            case .sevenZip: return "7z"
             case .aar: return "aar"
             }
         }
@@ -218,11 +222,32 @@ public enum ArchiveEngine {
         return (combined, true)
     }
 
-    // MARK: - Encrypted ZIP / Archive Inspection
+    // MARK: - Encrypted ZIP / 7z / RAR5 Inspection
+
+    private static func findOptional7zzExecutable() -> String? {
+        for path in ["/opt/homebrew/bin/7zz", "/usr/local/bin/7zz", "/opt/homebrew/bin/7z", "/usr/local/bin/7z"] {
+            if FileManager.default.isExecutableFile(atPath: path) {
+                return path
+            }
+        }
+        return nil
+    }
+
+    private static func findOptionalUnarExecutable() -> String? {
+        for path in ["/opt/homebrew/bin/unar", "/usr/local/bin/unar"] {
+            if FileManager.default.isExecutableFile(atPath: path) {
+                return path
+            }
+        }
+        return nil
+    }
 
     public static func isArchiveEncrypted(_ archiveURL: URL) -> Bool {
+        if archiveURL.pathExtension.lowercased() == "aar" { return false }
+        if LibArchiveCBridge.isAvailable && LibArchiveCBridge.hasEncryptedEntries(path: archiveURL.path) {
+            return true
+        }
         if archiveURL.pathExtension.lowercased() == "zip" {
-            // Info-ZIP `zipinfo -l` marks encrypted entries with an uppercase 'T' or 'B' in the 5th column (e.g. "Bx" or "Tx")
             if let out = try? runProcess(executable: "/usr/bin/zipinfo", arguments: ["-l", archiveURL.path]) {
                 for line in out.split(whereSeparator: \.isNewline) {
                     let s = String(line).trimmingCharacters(in: .whitespaces)
@@ -240,9 +265,9 @@ public enum ArchiveEngine {
         return false
     }
 
-    // MARK: - Zero-Extract Tree Listing
+    // MARK: - Zero-Extract Tree Listing (libarchive C direct)
 
-    public static func listEntries(in archiveURL: URL) async throws -> [ArchiveEntryNode] {
+    public static func listEntries(in archiveURL: URL, password: String? = nil) async throws -> [ArchiveEntryNode] {
         try await Task.detached(priority: .userInitiated) {
             let (workingURL, isTemp) = try resolveWorkingArchiveURL(for: archiveURL, token: nil)
             defer { if isTemp { try? FileManager.default.removeItem(at: workingURL) } }
@@ -250,6 +275,22 @@ public enum ArchiveEngine {
             if workingURL.pathExtension.lowercased() == "aar" {
                 return try listAppleArchiveEntries(in: workingURL)
             }
+
+            if LibArchiveCBridge.isAvailable {
+                do {
+                    let (entries, _) = try LibArchiveCBridge.inspectArchive(
+                        path: workingURL.path,
+                        passphrase: password
+                    )
+                    let rawItems = entries.map { (path: $0.path, size: $0.sizeBytes, isDir: $0.isDirectory) }
+                    return buildHierarchy(from: rawItems)
+                } catch EngineError.passwordRequired, EngineError.wrongPassword {
+                    throw (password?.isEmpty == false) ? EngineError.wrongPassword : EngineError.passwordRequired
+                } catch {
+                    // Fallback to system tar if an exotic filter requires external tool
+                }
+            }
+
             let output = try runProcess(
                 executable: "/usr/bin/tar",
                 arguments: ["-tvf", workingURL.path]
@@ -257,6 +298,20 @@ public enum ArchiveEngine {
             let rawItems = parseTarVerboseListing(output)
             return buildHierarchy(from: rawItems)
         }.value
+    }
+
+    private static func inspectRawEntries(
+        workingURL: URL,
+        password: String?,
+        token: ArchiveCancellationToken?
+    ) throws -> [(path: String, size: Int64, isDir: Bool)] {
+        if LibArchiveCBridge.isAvailable,
+           let (entries, _) = try? LibArchiveCBridge.inspectArchive(path: workingURL.path, passphrase: password),
+           !entries.isEmpty {
+            return entries.map { (path: $0.path, size: $0.sizeBytes, isDir: $0.isDirectory) }
+        }
+        let verboseOut = (try? runProcess(executable: "/usr/bin/tar", arguments: ["-tvf", workingURL.path], token: token)) ?? ""
+        return parseTarVerboseListing(verboseOut)
     }
 
     // MARK: - Smart Anti-Scatter Extraction (With Progress, Cancel & Password Support)
@@ -286,11 +341,11 @@ public enum ArchiveEngine {
                     throw EngineError.passwordRequired
                 }
 
-                let verboseOut = (try? runProcess(executable: "/usr/bin/tar", arguments: ["-tvf", workingURL.path], token: token)) ?? ""
-                let parsedEntries = parseTarVerboseListing(verboseOut)
+                let parsedEntries = try inspectRawEntries(workingURL: workingURL, password: password, token: token)
                 let compressedSize = (try? FileManager.default.attributesOfItem(atPath: workingURL.path)[.size] as? Int64) ?? 0
                 try validateEntriesSecurity(entries: parsedEntries, compressedArchiveBytes: compressedSize)
                 let totalEntries = max(parsedEntries.count, 1)
+                let totalBytes = parsedEntries.reduce(Int64(0)) { $0 &+ max($1.size, 0) }
 
                 let topLevelNames = Set(
                     parsedEntries
@@ -321,6 +376,7 @@ public enum ArchiveEngine {
                     selectedPaths: nil,
                     password: password,
                     totalExpectedEntries: totalEntries,
+                    totalExpectedBytes: totalBytes,
                     token: token
                 )
 
@@ -370,6 +426,7 @@ public enum ArchiveEngine {
                     selectedPaths: entryPaths,
                     password: password,
                     totalExpectedEntries: max(entryPaths.count, 1),
+                    totalExpectedBytes: 0,
                     token: token
                 )
                 repairGarbledFilenamesIfNeeded(under: destinationDir)
@@ -389,9 +446,73 @@ public enum ArchiveEngine {
         selectedPaths: [String]?,
         password: String?,
         totalExpectedEntries: Int,
+        totalExpectedBytes: Int64,
         token: ArchiveCancellationToken
     ) throws {
-        if let pwd = password, !pwd.isEmpty, workingURL.pathExtension.lowercased() == "zip" {
+        // Primary path: Zero-subprocess native libarchive C streaming engine
+        if LibArchiveCBridge.isAvailable {
+            do {
+                let filterSet = selectedPaths.map(Set.init)
+                try LibArchiveCBridge.extractArchiveStreaming(
+                    path: workingURL.path,
+                    destinationDir: extractTarget,
+                    onlyEntryPaths: filterSet,
+                    totalUncompressedBytesHint: totalExpectedBytes,
+                    passphrase: password,
+                    token: token,
+                    onProgress: { frac, fileName in
+                        Task { @MainActor in
+                            ArchiveJobProgress.shared.update(fraction: frac, text: "正在解压 \(fileName)")
+                        }
+                    }
+                )
+                return
+            } catch EngineError.cancelled {
+                throw EngineError.cancelled
+            } catch let EngineError.securityViolation(reason) {
+                throw EngineError.securityViolation(reason)
+            } catch EngineError.passwordRequired, EngineError.wrongPassword {
+                // If ZIP/7z/RAR encrypted with an algorithm libarchive couldn't decrypt (e.g. AES-256 7z/RAR5),
+                // allow falling through ONLY when a password IS provided so 7zz/unar/unzip can decrypt it;
+                // otherwise immediately request password from user.
+                if password == nil || password?.isEmpty == true {
+                    throw EngineError.passwordRequired
+                }
+            } catch {
+                // Fall through to specialized password/CLI tools if a proprietary encrypted 7z/RAR5 header requires 7zz/unar/unzip
+            }
+        }
+
+        let ext = workingURL.pathExtension.lowercased()
+        if let pwd = password, !pwd.isEmpty, (ext == "7z" || ext == "rar") {
+            if let sevenZ = findOptional7zzExecutable() {
+                var args = ["x", "-y", "-p\(pwd)", "-o\(extractTarget.path)", workingURL.path]
+                if let selectedPaths, !selectedPaths.isEmpty {
+                    args.append(contentsOf: selectedPaths)
+                }
+                _ = try runStreamingProcess(
+                    executable: sevenZ,
+                    arguments: args,
+                    totalLinesEstimate: totalExpectedEntries,
+                    token: token
+                )
+                return
+            } else if let unar = findOptionalUnarExecutable() {
+                var args = ["-f", "-p", pwd, "-o", extractTarget.path, workingURL.path]
+                if let selectedPaths, !selectedPaths.isEmpty {
+                    args.append(contentsOf: selectedPaths)
+                }
+                _ = try runStreamingProcess(
+                    executable: unar,
+                    arguments: args,
+                    totalLinesEstimate: totalExpectedEntries,
+                    token: token
+                )
+                return
+            }
+        }
+
+        if let pwd = password, !pwd.isEmpty, ext == "zip" {
             var args = ["-o", "-P", pwd, workingURL.path]
             if let selectedPaths, !selectedPaths.isEmpty {
                 args.append(contentsOf: selectedPaths)
@@ -432,7 +553,7 @@ public enum ArchiveEngine {
         }
     }
 
-    // MARK: - Single Entry On-Demand Extraction (For Direct Preview in Prism)
+    // MARK: - Single Entry On-Demand Extraction (For Spacebar QuickLook & Direct Preview)
 
     public static func extractSingleEntry(
         archiveURL: URL,
@@ -440,25 +561,45 @@ public enum ArchiveEngine {
         password: String? = nil
     ) async throws -> URL {
         try await Task.detached(priority: .userInitiated) {
-            let pseudo = [(path: entryPath, size: Int64(0), isDir: false)]
+            let cleanEntry = entryPath.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+            let pseudo = [(path: cleanEntry, size: Int64(0), isDir: false)]
             try validateEntriesSecurity(entries: pseudo, compressedArchiveBytes: 0)
 
             let scratch = URL(fileURLWithPath: NSTemporaryDirectory())
                 .appendingPathComponent("PrismArchivePreview-\(UUID().uuidString)", isDirectory: true)
             try FileManager.default.createDirectory(at: scratch, withIntermediateDirectories: true)
 
+            if LibArchiveCBridge.isAvailable {
+                do {
+                    try LibArchiveCBridge.extractArchiveStreaming(
+                        path: archiveURL.path,
+                        destinationDir: scratch,
+                        onlyEntryPaths: [cleanEntry],
+                        passphrase: password
+                    )
+                    let candidate = scratch.appendingPathComponent(cleanEntry)
+                    if FileManager.default.fileExists(atPath: candidate.path) {
+                        return candidate
+                    }
+                } catch EngineError.passwordRequired, EngineError.wrongPassword {
+                    throw (password?.isEmpty == false) ? EngineError.wrongPassword : EngineError.passwordRequired
+                } catch {
+                    // Fall back to CLI tool below
+                }
+            }
+
             if let pwd = password, !pwd.isEmpty, archiveURL.pathExtension.lowercased() == "zip" {
                 _ = try runProcess(
                     executable: "/usr/bin/unzip",
-                    arguments: ["-o", "-P", pwd, archiveURL.path, entryPath, "-d", scratch.path]
+                    arguments: ["-o", "-P", pwd, archiveURL.path, cleanEntry, "-d", scratch.path]
                 )
             } else {
                 _ = try runProcess(
                     executable: "/usr/bin/tar",
-                    arguments: ["-xf", archiveURL.path, "-C", scratch.path, entryPath]
+                    arguments: ["-xf", archiveURL.path, "-C", scratch.path, cleanEntry]
                 )
             }
-            return scratch.appendingPathComponent(entryPath)
+            return scratch.appendingPathComponent(cleanEntry)
         }.value
     }
 
@@ -483,7 +624,6 @@ public enum ArchiveEngine {
 
                 case .zip:
                     if let pwd = password, !pwd.isEmpty {
-                        // Password-protected ZIP via system /usr/bin/zip
                         let parent = sources[0].deletingLastPathComponent()
                         var args = ["-r", "-q", "-P", pwd, destinationURL.path]
                         for src in sources {
@@ -544,6 +684,55 @@ public enum ArchiveEngine {
                         environment: stripMacMetadata ? ["COPYFILE_DISABLE": "1"] : [:],
                         token: token
                     )
+
+                case .tarXz:
+                    let parent = sources[0].deletingLastPathComponent()
+                    var args = ["-cJf", destinationURL.path, "-C", parent.path]
+                    if stripMacMetadata {
+                        args.append(contentsOf: ["--exclude", ".DS_Store", "--exclude", "__MACOSX", "--exclude", "._*"])
+                    }
+                    for src in sources {
+                        args.append(src.lastPathComponent)
+                    }
+                    _ = try runProcess(
+                        executable: "/usr/bin/tar",
+                        arguments: args,
+                        environment: stripMacMetadata ? ["COPYFILE_DISABLE": "1"] : [:],
+                        token: token
+                    )
+
+                case .sevenZip:
+                    let parent = sources[0].deletingLastPathComponent()
+                    if let pwd = password, !pwd.isEmpty, let sevenZ = findOptional7zzExecutable() {
+                        var args = ["a", "-t7z", "-p\(pwd)", "-mhe=on", destinationURL.path]
+                        for src in sources {
+                            args.append(src.lastPathComponent)
+                        }
+                        if stripMacMetadata {
+                            args.append(contentsOf: ["-xr!.DS_Store", "-xr!__MACOSX", "-xr!._*"])
+                        }
+                        _ = try runProcess(
+                            executable: sevenZ,
+                            arguments: args,
+                            workingDirectory: parent,
+                            environment: stripMacMetadata ? ["COPYFILE_DISABLE": "1"] : [:],
+                            token: token
+                        )
+                    } else {
+                        var args = ["--format", "7zip", "-cf", destinationURL.path, "-C", parent.path]
+                        if stripMacMetadata {
+                            args.append(contentsOf: ["--exclude", ".DS_Store", "--exclude", "__MACOSX", "--exclude", "._*"])
+                        }
+                        for src in sources {
+                            args.append(src.lastPathComponent)
+                        }
+                        _ = try runProcess(
+                            executable: "/usr/bin/tar",
+                            arguments: args,
+                            environment: stripMacMetadata ? ["COPYFILE_DISABLE": "1"] : [:],
+                            token: token
+                        )
+                    }
                 }
             }.value
             await ArchiveJobProgress.shared.finishJob(finalText: "已完成打包 \(destinationURL.lastPathComponent)")

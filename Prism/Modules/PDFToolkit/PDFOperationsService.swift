@@ -239,6 +239,117 @@ public enum PDFOperationsService {
         return true
     }
 
+    // MARK: - Physical Text Redaction & Batch Page Numbers
+
+    public static let redactionAnnotationTag = "PRISM_REDACTION"
+
+    /// Marks the given `PDFSelection` with opaque black redaction blocks tagged for physical raster burn-in.
+    @MainActor
+    public static func markSelectionForRedaction(_ selection: PDFSelection) -> Int {
+        var added = 0
+        for lineSel in selection.selectionsByLine() {
+            guard let page = lineSel.pages.first else { continue }
+            let bounds = lineSel.bounds(for: page).insetBy(dx: -1.5, dy: -1.0)
+            let box = PDFAnnotation(bounds: bounds, forType: .square, withProperties: nil)
+            box.userName = redactionAnnotationTag
+            box.color = .black
+            box.interiorColor = .black
+            let border = PDFBorder()
+            border.lineWidth = 1.0
+            box.border = border
+            page.addAnnotation(box)
+            added += 1
+        }
+        return added
+    }
+
+    /// Permanently destroys underlying PDF text/vector streams on every page containing a `PRISM_REDACTION` mark
+    /// by rasterizing redacted pages at 216 DPI with opaque black bars, while keeping unredacted pages 100% vector.
+    @MainActor
+    public static func exportPhysicallyRedactedPDF(document: PDFDocument, outputURL: URL) -> (success: Bool, redactedPages: Int) {
+        guard document.pageCount > 0 else { return (false, 0) }
+        let outDoc = PDFDocument()
+        var burnedPages = 0
+
+        for idx in 0..<document.pageCount {
+            guard let page = document.page(at: idx) else { continue }
+            let hasRedaction = page.annotations.contains { $0.userName == redactionAnnotationTag }
+
+            if hasRedaction {
+                let media = page.bounds(for: .mediaBox)
+                let scale: CGFloat = 3.0 // 216 DPI crisp raster burn-in
+                let pxW = max(Int(media.width * scale), 1)
+                let pxH = max(Int(media.height * scale), 1)
+                guard let ctx = CGContext(
+                    data: nil,
+                    width: pxW,
+                    height: pxH,
+                    bitsPerComponent: 8,
+                    bytesPerRow: 0,
+                    space: CGColorSpaceCreateDeviceRGB(),
+                    bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue
+                ) else { continue }
+
+                ctx.setFillColor(NSColor.white.cgColor)
+                ctx.fill(CGRect(x: 0, y: 0, width: pxW, height: pxH))
+                ctx.saveGState()
+                ctx.scaleBy(x: scale, y: scale)
+                ctx.translateBy(x: -media.minX, y: -media.minY)
+                page.draw(with: .mediaBox, to: ctx)
+                // Paint guaranteed opaque black bars over every redaction rect
+                ctx.setFillColor(NSColor.black.cgColor)
+                for ann in page.annotations where ann.userName == redactionAnnotationTag {
+                    ctx.fill(ann.bounds)
+                }
+                ctx.restoreGState()
+
+                if let cg = ctx.makeImage() {
+                    let nsImg = NSImage(cgImage: cg, size: media.size)
+                    if let safePage = PDFPage(image: nsImg) {
+                        safePage.setBounds(media, for: .mediaBox)
+                        outDoc.insert(safePage, at: outDoc.pageCount)
+                        burnedPages += 1
+                    }
+                }
+            } else if let cleanCopy = page.copy() as? PDFPage {
+                outDoc.insert(cleanCopy, at: outDoc.pageCount)
+            }
+        }
+
+        let ok = outDoc.write(to: outputURL)
+        return (ok, burnedPages)
+    }
+
+    /// Stamps vector footer page numbers (`第 X / N 页`) across all pages in the document.
+    @MainActor
+    public static func stampPageNumbers(document: PDFDocument) -> Int {
+        let total = document.pageCount
+        guard total > 0 else { return 0 }
+        for idx in 0..<total {
+            guard let page = document.page(at: idx) else { continue }
+            let box = page.bounds(for: .cropBox)
+            let labelWidth: CGFloat = 120
+            let labelHeight: CGFloat = 18
+            let rect = CGRect(
+                x: box.midX - labelWidth / 2,
+                y: max(box.minY + 12, 8),
+                width: labelWidth,
+                height: labelHeight
+            )
+            let stamp = PDFAnnotation(bounds: rect, forType: .freeText, withProperties: nil)
+            stamp.contents = "第 \(idx + 1) / \(total) 页"
+            stamp.font = NSFont.monospacedDigitSystemFont(ofSize: 9.5, weight: .medium)
+            stamp.fontColor = NSColor.darkGray
+            stamp.alignment = .center
+            stamp.color = .clear
+            let border = PDFBorder()
+            border.lineWidth = 0
+            stamp.border = border
+            page.addAnnotation(stamp)
+        }
+        return total
+    }
+
     // MARK: - Images <-> PDF Conversion
 
     public static func imagesToPDF(imageURLs: [URL], outputURL: URL) {
