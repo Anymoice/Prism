@@ -768,18 +768,18 @@ public enum ArchiveEngine {
         var rawItems: [(path: String, size: Int64, isDir: Bool)] = []
         while let header = try decodeStream.readHeader() {
             if let pathField = header.field(forKey: ArchiveHeader.FieldKey("PAT")),
-               case .string(let entryPayload) = pathField {
+               case .string(_, let entryPath) = pathField {
                 var size: Int64 = 0
                 if let sizeField = header.field(forKey: ArchiveHeader.FieldKey("SIZ")),
-                   case .uint(let bytesPayload) = sizeField {
-                    size = Int64(bytesPayload.value)
+                   case .uint(_, let byteSize) = sizeField {
+                    size = Int64(byteSize)
                 }
                 var isDir = false
                 if let typeField = header.field(forKey: ArchiveHeader.FieldKey("TYP")),
-                   case .uint(let typPayload) = typeField {
-                    isDir = (typPayload.value == UInt64(UnicodeScalar("D").value))
+                   case .uint(_, let typVal) = typeField {
+                    isDir = (typVal == UInt64(UnicodeScalar("D").value))
                 }
-                rawItems.append((entryPayload.value, size, isDir))
+                rawItems.append((entryPath, size, isDir))
             }
         }
         return buildHierarchy(from: rawItems)

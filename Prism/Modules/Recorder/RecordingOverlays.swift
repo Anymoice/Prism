@@ -695,13 +695,10 @@ private struct RecordingTrimStudioView: View {
         clicks: [RecordedClickEvent],
         zoomScale: CGFloat
     ) -> AVVideoComposition {
-        let instruction = AVMutableVideoCompositionInstruction()
-        instruction.timeRange = CMTimeRange(start: .zero, duration: duration)
-
-        let layerInst = AVMutableVideoCompositionLayerInstruction(assetTrack: track)
+        var layerConfig = AVVideoCompositionLayerInstruction.Configuration(assetTrack: track)
         let identity = CGAffineTransform.identity
 
-        // Filter clicks spaced at least 1.8s apart so zoom ramps never overlap
+        // Filter clicks spaced at least 1.8s apart so zoom animations never overlap
         var filtered: [RecordedClickEvent] = []
         for c in clicks where c.timestamp >= trimStart + 0.15 && c.timestamp <= trimEnd - 0.5 {
             if let last = filtered.last, c.timestamp - last.timestamp < 1.8 {
@@ -713,6 +710,7 @@ private struct RecordingTrimStudioView: View {
         let rampIn: Double = 0.28
         let hold: Double = 0.85
         let rampOut: Double = 0.35
+        let easeSteps = 10
 
         for click in filtered {
             let t0 = max(click.timestamp - 0.05, trimStart)
@@ -731,29 +729,38 @@ private struct RecordingTrimStudioView: View {
             let clampedTx = min(max(rawTx, minTx), 0)
             let clampedTy = min(max(rawTy, minTy), 0)
 
-            let zoomed = CGAffineTransform(translationX: clampedTx, y: clampedTy)
-                .scaledBy(x: zoomScale, y: zoomScale)
+            // Smooth cosine ease-in keyframes
+            for step in 0...easeSteps {
+                let u = Double(step) / Double(easeSteps)
+                let ease = 0.5 * (1.0 - cos(Double.pi * u))
+                let s = 1.0 + (Double(zoomScale) - 1.0) * ease
+                let tx = Double(clampedTx) * ease
+                let ty = Double(clampedTy) * ease
+                let xf = CGAffineTransform(translationX: tx, y: ty).scaledBy(x: s, y: s)
+                let time = CMTime(seconds: t0 + rampIn * u, preferredTimescale: 600)
+                layerConfig.setTransform(xf, at: time)
+            }
 
-            layerInst.setTransformRamp(
-                fromStart: identity,
-                toEnd: zoomed,
-                timeRange: CMTimeRange(
-                    start: CMTime(seconds: t0, preferredTimescale: 600),
-                    end: CMTime(seconds: tInEnd, preferredTimescale: 600)
-                )
-            )
-            layerInst.setTransform(zoomed, at: CMTime(seconds: tInEnd, preferredTimescale: 600))
-            layerInst.setTransformRamp(
-                fromStart: zoomed,
-                toEnd: identity,
-                timeRange: CMTimeRange(
-                    start: CMTime(seconds: tHoldEnd, preferredTimescale: 600),
-                    end: CMTime(seconds: tOutEnd, preferredTimescale: 600)
-                )
-            )
+            // Smooth cosine ease-out keyframes back to 1.0x identity
+            for step in 1...easeSteps {
+                let u = Double(step) / Double(easeSteps)
+                let ease = 0.5 * (1.0 + cos(Double.pi * u))
+                let s = 1.0 + (Double(zoomScale) - 1.0) * ease
+                let tx = Double(clampedTx) * ease
+                let ty = Double(clampedTy) * ease
+                let xf = (step == easeSteps)
+                    ? identity
+                    : CGAffineTransform(translationX: tx, y: ty).scaledBy(x: s, y: s)
+                let time = CMTime(seconds: tHoldEnd + rampOut * u, preferredTimescale: 600)
+                layerConfig.setTransform(xf, at: time)
+            }
         }
 
-        instruction.layerInstructions = [layerInst]
+        let layerInst = AVVideoCompositionLayerInstruction(configuration: layerConfig)
+        var instConfig = AVVideoCompositionInstruction.Configuration()
+        instConfig.timeRange = CMTimeRange(start: .zero, duration: duration)
+        instConfig.layerInstructions = [layerInst]
+        let instruction = AVVideoCompositionInstruction(configuration: instConfig)
 
         var config = AVVideoComposition.Configuration()
         config.renderSize = naturalSize

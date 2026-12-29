@@ -380,7 +380,7 @@ public struct PDFToolkitWorkspaceView: View {
                 .padding(10)
             }
             .dropDestination(for: URL.self) { urls, _ in
-                insertDroppedPages(urls: urls, at: min(currentPageIndex + 1, max(pageCount, 0)))
+                return insertDroppedPages(urls: urls, at: min(currentPageIndex + 1, max(pageCount, 0)))
             }
         }
     }

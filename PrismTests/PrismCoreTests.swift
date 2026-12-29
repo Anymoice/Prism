@@ -517,7 +517,7 @@ final class PrismCoreTests: XCTestCase {
         XCTAssertNil(item.textContent)
         XCTAssertEqual(service.loadFullText(for: item), hugeText)
 
-        service.setPinboardTag(item, tag: "开发")
+        service.setPinboardTag("开发", for: item)
         XCTAssertEqual(service.items.first?.pinboardTag, "开发")
 
         let formats = ClipboardColorConverter.formats(forHex: "#34C759")

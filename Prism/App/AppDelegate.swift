@@ -132,10 +132,9 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegat
 
     private func observeSystemAppearanceForAdaptiveIcon() {
         applyAdaptiveDockIcon(for: NSApp.effectiveAppearance)
-        appearanceObservation = NSApp.observe(\.effectiveAppearance, options: [.new]) { [weak self] app, _ in
-            let appearance = app.effectiveAppearance
+        appearanceObservation = NSApp.observe(\.effectiveAppearance, options: [.new]) { [weak self] _, _ in
             Task { @MainActor in
-                self?.applyAdaptiveDockIcon(for: appearance)
+                self?.applyAdaptiveDockIcon(for: NSApp.effectiveAppearance)
             }
         }
     }
