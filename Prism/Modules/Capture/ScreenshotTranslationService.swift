@@ -3,8 +3,12 @@ import CoreGraphics
 import Foundation
 import NaturalLanguage
 import SwiftUI
-import Translation
+@preconcurrency import Translation
 import Vision
+
+fileprivate struct UnsafeTranslationSessionBox: @unchecked Sendable {
+    nonisolated(unsafe) let session: TranslationSession
+}
 
 /// 1Capture-Parity Offline-First Screenshot Translation Engine:
 /// - Runs on-device Vision OCR with exact line bounding boxes.
@@ -183,6 +187,25 @@ public enum ScreenshotTranslationEngine {
         }
         return text
     }
+
+    fileprivate static func runNativeSession(
+        _ sessionBox: UnsafeTranslationSessionBox,
+        sourceTexts: [String]
+    ) async throws -> [Int: String] {
+        var requests: [TranslationSession.Request] = []
+        requests.reserveCapacity(sourceTexts.count)
+        for (idx, text) in sourceTexts.enumerated() {
+            requests.append(TranslationSession.Request(sourceText: text, clientIdentifier: "\(idx)"))
+        }
+        let responses = try await sessionBox.session.translations(from: requests)
+        var byIndex: [Int: String] = [:]
+        for resp in responses {
+            if let idStr = resp.clientIdentifier, let idx = Int(idStr) {
+                byIndex[idx] = resp.targetText
+            }
+        }
+        return byIndex
+    }
 }
 
 private struct ScreenshotTranslationView: View {
@@ -318,7 +341,8 @@ private struct ScreenshotTranslationView: View {
             await prepareOCRAndTriggerTranslation()
         }
         .translationTask(translationConfig) { session in
-            await executeTranslationSession(session)
+            let sessionBox = UnsafeTranslationSessionBox(session: session)
+            await executeTranslationSession(sessionBox)
         }
     }
 
@@ -389,22 +413,16 @@ private struct ScreenshotTranslationView: View {
         }
     }
 
-    private func executeTranslationSession(_ session: TranslationSession) async {
+    private func executeTranslationSession(_ sessionBox: UnsafeTranslationSessionBox) async {
         let currentExtracted = extractedLines
         guard !currentExtracted.isEmpty else { return }
-
-        let requests = currentExtracted.enumerated().map { idx, item in
-            TranslationSession.Request(sourceText: item.0, clientIdentifier: "\(idx)")
-        }
+        let sourceTexts = currentExtracted.map(\.0)
 
         do {
-            let responses = try await session.translations(from: requests)
-            var byIndex: [Int: String] = [:]
-            for resp in responses {
-                if let idStr = resp.clientIdentifier, let idx = Int(idStr) {
-                    byIndex[idx] = resp.targetText
-                }
-            }
+            let byIndex = try await ScreenshotTranslationEngine.runNativeSession(
+                sessionBox,
+                sourceTexts: sourceTexts
+            )
             var built: [TranslatedTextLine] = []
             for (idx, item) in currentExtracted.enumerated() {
                 built.append(
